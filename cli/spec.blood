@@ -22,43 +22,43 @@ pub enum ValueKind {
 /// An option, or a positional argument if `positional` is set.
 pub struct Arg {
     /// The long option without its dashes, or the argument's name.
-    name: str,
-    kind: ValueKind = .Text,
-    help: str = "",
+    pub name: str,
+    pub kind: ValueKind = .Text,
+    pub help: str = "",
     /// One letter, or empty.
-    short: str = "",
+    pub short: str = "",
     /// What help calls the value; the upper-case name if empty.
-    value: str = "",
+    pub value: str = "",
     /// The value used when it is not given, shown in help.
-    default: str = "",
-    positional: bool = false,
-    optional: bool = false,
+    pub default: str = "",
+    pub positional: bool = false,
+    pub optional: bool = false,
     /// Takes every remaining argument.
-    many: bool = false,
+    pub many: bool = false,
     /// Fewest values a `many` argument takes.
-    least: u64 = 1,
+    pub least: u64 = 1,
     /// An option this one cannot be used with.
-    conflicts: str = "",
+    pub conflicts: str = "",
 }
 
 /// A command. Line breaks in `about` and `long` only mark paragraphs and
 /// lines that start with a space, as in Rust doc comments.
 pub struct Command {
-    name: str,
-    about: str,
+    pub name: str,
+    pub about: str,
     /// What `--help` shows after `about`.
-    long: str = "",
+    pub long: str = "",
     /// Ends `--help`.
-    examples: str = "",
+    pub examples: str = "",
     /// Ends `-h`.
-    after: str = "",
-    alias: str = "",
-    args: Vec<Arg> = [],
-    subs: Vec<Command> = [],
+    pub after: str = "",
+    pub alias: str = "",
+    pub args: Vec<Arg> = [],
+    pub subs: Vec<Command> = [],
     /// Runs without a subcommand too.
-    runs_alone: bool = false,
+    pub runs_alone: bool = false,
     /// No arguments at all shows the help.
-    help_if_empty: bool = false,
+    pub help_if_empty: bool = false,
 }
 
 priv const U8: ValueKind = .Int { max: 0xFF }

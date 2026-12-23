@@ -5,11 +5,11 @@ namespace apexkb_blood
 // `%-d`, `%_d` and `%0d`.
 
 /// A strftime format with a specifier nobody knows, or one cut short.
-pub struct BadFormat { format: str }
+pub struct BadFormat { pub format: str }
 
 /// A moment in local time, and how far that zone is from UTC in seconds.
 @derive(Copy)
-pub struct LocalTime { at: std.time.DateTime, offset: i64, unix: i64 }
+pub struct LocalTime { pub at: std.time.DateTime, pub offset: i64, pub unix: i64 }
 
 pub fn local_now() -> LocalTime needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
@@ -17,13 +17,14 @@ pub fn local_now() -> LocalTime needs { std.sys.Clock } {
     LocalTime { at: std.time.at_offset(now, offset), offset, unix: std.i64.div_floor(now.ns, 1_000_000_000i64) }
 }
 
+@derive(Copy)
 priv enum Pad { Zero, Space, None }
 
 priv fn put_number(mut out: str, n: i64, width: u64, pad: Pad) {
     let text: str = "${if n < 0 { -n } else { n }}"
     if n < 0 { out.push("-") }
     if !(pad is .None) {
-        for _ in text.len..std.num.max(width, text.len) { out.push(if pad is .Zero { "0" } else { " " }) }
+        for _ in text.len()..std.num.max(width, text.len()) { out.push(if pad is .Zero { "0" } else { " " }) }
     }
     out.push(text)
 }
@@ -79,27 +80,27 @@ pub fn strftime(format: str, t: LocalTime) -> str fails { BadFormat } {
     let f: [u8] = format
     let i: u64 = 0
     let from: u64 = 0
-    while i < f.len {
+    while i < f.len() {
         if f[i] != '%' {
             i += 1
             continue
         }
         out.push(format[from..i])
-        let used: u64 = put_spec(mut out, f[i + 1..f.len], t) ?? fail BadFormat { format: format.clone() }
+        let used: u64 = put_spec(mut out, f[i + 1..f.len()], t) ?? fail BadFormat { format: format.clone() }
         i += 1 + used
         from = i
     }
-    out.push(format[from..f.len])
+    out.push(format[from..f.len()])
     out
 }
 
 /// Write the specifier at the start of `spec` (the text after a `%`) and
 /// return its length, or `.None` if there is no such specifier.
 priv fn put_spec(mut out: str, spec: [u8], t: LocalTime) -> Option<u64> {
-    if spec.len == 0 { return .None }
+    if spec.len() == 0 { return .None }
     let c: u8 = spec[0]
     if c == '-' || c == '_' || c == '0' {
-        if spec.len < 2 { return .None }
+        if spec.len() < 2 { return .None }
         let pad: Pad = if c == '-' { .None } else if c == '_' { .Space } else { .Zero }
         let .Some((n, width, _)) = number_for(spec[1], t) else { return .None }
         put_number(mut out, n, width, pad)
@@ -112,24 +113,24 @@ priv fn put_spec(mut out: str, spec: [u8], t: LocalTime) -> Option<u64> {
     let nano: i64 = t.at.time.nano.to_i64()
     if c == ':' {
         let colons: u64 = 1
-        while colons < spec.len && spec[colons] == ':' { colons += 1 }
-        if colons > 3 || colons >= spec.len || spec[colons] != 'z' { return .None }
+        while colons < spec.len() && spec[colons] == ':' { colons += 1 }
+        if colons > 3 || colons >= spec.len() || spec[colons] != 'z' { return .None }
         put_offset(mut out, t.offset, ":", if colons == 3 { 1 } else { colons + 1 })
         return .Some(colons + 1)
     }
     if c == '.' {
-        if spec.len > 1 && spec[1] == 'f' {
+        if spec.len() > 1 && spec[1] == 'f' {
             put_fraction(mut out, nano)
             return .Some(2)
         }
-        if spec.len < 3 || spec[2] != 'f' { return .None }
+        if spec.len() < 3 || spec[2] != 'f' { return .None }
         let digits: u64 = put_digits(spec[1])?
         out.push(".")
         put_number(mut out, scaled(nano, digits), digits, .Zero)
         return .Some(3)
     }
     if c == '3' || c == '6' || c == '9' {
-        if spec.len < 2 || spec[1] != 'f' { return .None }
+        if spec.len() < 2 || spec[1] != 'f' { return .None }
         let digits: u64 = put_digits(c)?
         put_number(mut out, scaled(nano, digits), digits, .Zero)
         return .Some(2)
@@ -178,7 +179,7 @@ priv fn scaled(nano: i64, digits: u64) -> i64 {
 /// everything else as it is.
 priv fn put_all(mut out: str, specs: str, t: LocalTime) {
     let b: [u8] = specs
-    for i in 0..b.len {
+    for i in 0..b.len() {
         if nibble(b[i]) is .None && !(b[i] >= 'A' && b[i] <= 'z') {
             out.push(specs[i..i + 1])
         } else {

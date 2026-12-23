@@ -5,14 +5,14 @@ namespace apexkb_blood
 // TCP.
 
 pub struct ServeOptions {
-    socket: str,
+    pub socket: str,
     /// Also listen on this TCP address (keep it on localhost).
-    tcp: Option<std.sys.SocketAddr>,
-    config_dir: str,
+    pub tcp: Option<std.sys.SocketAddr>,
+    pub config_dir: str,
 }
 
 /// Why the daemon could not start.
-pub struct ServeError { why: str }
+pub struct ServeError { pub why: str }
 
 /// The version this build reports. Release builds set it through
 /// tools/release.sh; others end in `-dev`, which sorts below every release of
@@ -27,7 +27,7 @@ pub fn default_socket() -> str needs { std.sys.Env } {
 
 /// Take over the socket path, unless a daemon already answers there.
 priv fn listen_unix(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { ServeError } {
-    let answered: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(path)?) } catch { _ => .None }
+    let answered: Option<std.os.Fd> = try std.sys.Unix.connect(path)
     if move answered is .Some(fd) {
         std.sys.Net.close_quiet(move fd)
         fail ServeError { why: "another apexkb daemon is already listening on ${path}" }

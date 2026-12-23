@@ -15,16 +15,16 @@ priv const MAX_BODY: u64 = 2 << 20
 priv const MAX_IMAGE: u64 = 32 << 20
 
 pub struct Request {
-    method: str,
+    pub method: str,
     /// Still percent-encoded, without the query.
-    path: str,
-    query: str,
-    content_type: str,
-    body: Vec<u8>,
+    pub path: str,
+    pub query: str,
+    pub content_type: str,
+    pub body: Vec<u8>,
 }
 
 /// A failed request: the HTTP status, and the `error` text of the reply.
-pub struct ApiError { status: u64, why: str }
+pub struct ApiError { pub status: u64, pub why: str }
 
 pub fn bad_request(why: str) -> ApiError { ApiError { status: 400, why: why.clone() } }
 
@@ -44,7 +44,7 @@ priv fn parse_head(text: str) -> Head fails { ApiError } {
             continue
         }
         let colon: u64 = line.find(":") ?? fail bad_request("malformed header")
-        let value: str = line[colon + 1..line.len].trim().clone()
+        let value: str = line[colon + 1..line.len()].trim().clone()
         match lower_ascii(line[0..colon]) {
             "content-type" => head.request.content_type = value,
             "content-length" => head.body_len = std.num.parse_u64(value) ?? fail bad_request("bad Content-Length"),
@@ -55,9 +55,9 @@ priv fn parse_head(text: str) -> Head fails { ApiError } {
     }
     head.request.method = words[0].clone()
     let target: str = words[1].clone()
-    let mark: u64 = target.find("?") ?? target.len
+    let mark: u64 = target.find("?") ?? target.len()
     head.request.path = target[0..mark].clone()
-    if mark < target.len { head.request.query = target[mark + 1..target.len].clone() }
+    if mark < target.len() { head.request.query = target[mark + 1..target.len()].clone() }
     head
 }
 
@@ -71,7 +71,7 @@ priv fn body_limit(path: str) -> u64 {
 /// Where the empty line after the head starts, looking from `from` on.
 pub fn head_end(b: [u8], from: u64) -> Option<u64> {
     let i: u64 = from
-    while i + 4 <= b.len {
+    while i + 4 <= b.len() {
         if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i) }
         i += 1
     }
@@ -79,11 +79,21 @@ pub fn head_end(b: [u8], from: u64) -> Option<u64> {
 }
 
 /// Why a request got no reply: the client left, stalled or the socket failed.
+@derive(Copy)
 pub struct Dropped {}
 
 /// A connection between a client and the daemon, and the poller that waits
 /// for it.
-pub linear struct Peer { fd: std.os.Fd, poller: std.sys.Poller, deadline: u64 }
+pub linear struct Peer { pub fd: std.os.Fd, pub poller: std.sys.Poller, pub deadline: u64 }
+
+/// Take over a connected socket. Closes it if it cannot be waited on.
+pub fn Peer.open(move fd: std.os.Fd, deadline: u64) -> Peer needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer { std.sys.Net.close_quiet(move fd) }
+    let poller = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    Peer { fd: move fd, poller: move poller, deadline }
+}
 
 pub fn Peer.hang_up(move c: Peer) needs { std.sys.Net, std.sys.Poll } {
     std.sys.Poll.close(mut c.poller) ?? ()
@@ -141,7 +151,7 @@ priv fn reason(status: u64) -> str {
 }
 
 priv fn reply_text(status: u64, body: str, with_body: bool) -> str {
-    let out: str = "HTTP/1.1 ${status} ${reason(status)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len}\r\nconnection: close\r\n\r\n"
+    let out: str = "HTTP/1.1 ${status} ${reason(status)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n"
     if with_body { out.push(body) }
     out
 }
@@ -198,12 +208,7 @@ priv fn serve_client(s: Shared, listener: std.os.Fd) needs { DaemonIo } {
     // Another worker may have been faster. This accepts TCP clients too;
     // `std.sys.Net.accept` sets options that Unix sockets refuse.
     let fd = std.os.unix_accept(listener) ?? return
-    let poller = std.sys.Poll.open() ?? {
-        std.sys.Net.close_quiet(move fd)
-        return
-    }
-    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
-    let c = Peer { fd: move fd, poller: move poller, deadline: std.sys.Clock.now() + HEAD_TIMEOUT }
+    let c = Peer.open(move fd, std.sys.Clock.now() + HEAD_TIMEOUT) ?? return
     answer(s, mut c)
     Peer.hang_up(move c)
 }

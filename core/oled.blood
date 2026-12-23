@@ -8,12 +8,12 @@ pub const FRAME_BYTES: u64 = 640
 
 /// One OLED frame, row-major, 1 bit per pixel, most significant bit leftmost.
 @derive(Eq)
-pub struct Frame { bits: [u8; 640] }
+pub struct Frame { pub bits: [u8; 640] }
 
 pub fn Frame.new() -> Frame { Frame { bits: [0; 640] } }
 
 pub fn Frame.from_bytes(bytes: [u8]) -> Option<Frame> {
-    if bytes.len != FRAME_BYTES { return .None }
+    if bytes.len() != FRAME_BYTES { return .None }
     let f = Frame.new()
     for i in 0..FRAME_BYTES { f.bits[i] = bytes[i] }
     .Some(f)
@@ -85,7 +85,7 @@ pub fn Align.parse(s: str) -> Option<Align> {
 
 /// Where text goes, in pixels.
 @derive(Copy)
-pub struct Area { x: i64, y: i64, w: u64, h: u64 }
+pub struct Area { pub x: i64, pub y: i64, pub w: u64, pub h: u64 }
 
 /// Word-wrap `text` to at most `cols` columns. Explicit newlines are kept and
 /// words longer than a line are hard-split.
@@ -96,7 +96,7 @@ pub fn wrap_text(text: str, cols: u64) -> Vec<str> {
         for whole in para.split_whitespace() {
             let word: str = whole.clone()
             while word.char_count() > cols {
-                if line.len > 0 {
+                if line.len() > 0 {
                     lines.push(line.clone())
                     line = ""
                 }
@@ -110,12 +110,12 @@ pub fn wrap_text(text: str, cols: u64) -> Vec<str> {
                 lines.push(move head)
                 word = rest
             }
-            let needed: u64 = if line.len == 0 { word.len } else { line.len + 1 + word.len }
+            let needed: u64 = if line.len() == 0 { word.len() } else { line.len() + 1 + word.len() }
             if needed > cols {
                 lines.push(line.clone())
                 line = ""
             }
-            if line.len > 0 { line.push(" ") }
+            if line.len() > 0 { line.push(" ") }
             line.push(word)
         }
         lines.push(move line)
@@ -144,17 +144,15 @@ priv fn draw_glyph(mut f: Frame, font: Font, c: u32, x: i64, y: i64) {
 /// the wrapped text fits. Lines that still do not fit at the smallest font
 /// are cut off.
 pub fn draw_text(mut frame: Frame, text: str, align: Align, area: Area) {
-    let font: Font = FONTS[FONTS.len - 1]
+    let font: Font = FONTS[FONTS.len() - 1]
     let lines: Vec<str> = []
-    let fits: bool = false
-    for f in FONTS {
+    let fits: bool = for f in FONTS {
         lines = wrap_text(text, std.num.max(area.w / f.w, 1u64))
         if lines.len() * f.h <= area.h {
             font = f
-            fits = true
-            break
+            break true
         }
-    }
+    } else { false }
     if !fits { lines.truncate(std.num.max(area.h / font.h, 1u64)) }
     let lh: i64 = font.h.to_i64()
     let top: i64 = area.y + (area.h.to_i64() - lines.len().to_i64() * lh) / 2
@@ -197,19 +195,19 @@ pub fn Fit.parse(s: str) -> Option<Fit> {
 
 @derive(Copy)
 pub struct ImageOptions {
-    fit: Fit = .Contain,
+    pub fit: Fit = .Contain,
     /// Floyd-Steinberg dithering; otherwise a plain threshold.
-    dither: bool = true,
+    pub dither: bool = true,
     /// Luma threshold (0-255) used when not dithering.
-    threshold: u8 = 128,
-    invert: bool = false,
+    pub threshold: u8 = 128,
+    pub invert: bool = false,
 }
 
 /// One frame of a (possibly animated) image.
-pub struct AnimFrame { frame: Frame, delay_ms: u32 }
+pub struct AnimFrame { pub frame: Frame, pub delay_ms: u32 }
 
 /// An image that could not be turned into frames, and why.
-pub struct BadImage { why: str }
+pub struct BadImage { pub why: str }
 
 priv fn image_problem(e: image.Error) -> BadImage {
     let why: str = match e {
@@ -264,7 +262,7 @@ priv fn triangle_weights(from: u64, to: u64, at: u64) -> Weights {
         w.push(v)
         sum += v
     }
-    for i in 0..w.len() { w[i] = w[i] / sum }
+    for x in mut w { x = x / sum }
     Weights { left: left.to_u64(), w }
 }
 
@@ -282,19 +280,19 @@ priv fn luma_byte(r: u8, g: u8, b: u8) -> u8 {
 
 /// Add `row`, times `k`, to `sums`.
 priv fn add_row(mut sums: [f32], row: [u8], k: f32) {
-    for i in 0..std.num.min(sums.len, row.len) { sums[i] += row[i].to_f32() * k }
+    for i in 0..std.num.min(sums.len(), row.len()) { sums[i] += row[i].to_f32() * k }
 }
 
 /// Copy a row of RGBA pixels into `out` with transparency counted as black.
 priv fn flatten_row(mut out: [u8], row: [u8]) {
-    for i in 0..row.len / 4 {
+    for i in 0..row.len() / 4 {
         let a: u32 = row[i * 4 + 3].to_u32()
         for c in 0..3u64 { out[i * 4 + c] = (row[i * 4 + c].to_u32() * a / 255).to_u8() }
     }
 }
 
 priv fn is_opaque(rgba: [u8]) -> bool {
-    for i in 0..rgba.len / 4 { if rgba[i * 4 + 3] != 255 { return false } }
+    for i in 0..rgba.len() / 4 { if rgba[i * 4 + 3] != 255 { return false } }
     true
 }
 
@@ -370,14 +368,14 @@ priv fn convert_image(rgba: [u8], w: u64, h: u64, opts: ImageOptions) -> Frame {
 
 priv fn threshold(luma: [u8], at: u8) -> Frame {
     let f = Frame.new()
-    for i in 0..luma.len { f.set(i % WIDTH, i / WIDTH, luma[i] >= at) }
+    for i in 0..luma.len() { f.set(i % WIDTH, i / WIDTH, luma[i] >= at) }
     f
 }
 
 /// Floyd-Steinberg dithering.
 priv fn dither(luma: [u8]) -> Frame {
     let f = Frame.new()
-    let err: Vec<f32> = Vec.with_capacity(luma.len)
+    let err: Vec<f32> = Vec.with_capacity(luma.len())
     for p in luma { err.push(p.to_f32()) }
     for y in 0..HEIGHT {
         for x in 0..WIDTH {

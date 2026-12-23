@@ -258,7 +258,7 @@ priv fn restore_slot(store: Store, kb: Keyboard, slot: u8, write: bool, new: Pro
     let old = try { kb.read_file(profile_file(slot - 1), Schema.B.payload_len())? } catch { e => fail keyboard_failed(e) }
     let before: std.json.Value = .Null
     let changed: bool = true
-    let held: Option<Profile> = try { .Some(Profile.parse(old.view_of())?) } catch { _ => .None }
+    let held: Option<Profile> = try Profile.parse(old.view_of())
     if held is .Some(h) && h.checksum_ok() {
         if h.schema != new.schema {
             fail bad_request("the profile is schema ${upper(new.schema)}, but the slot holds schema ${upper(h.schema)}")
@@ -315,7 +315,7 @@ priv fn oled_job(r: Request, slot: u8) -> OnboardJob fails { ApiError } {
 /// the profile (`0x0201`-`0x0205`) and lighting (`0x0301`-`0x0305`) files can
 /// be read.
 priv fn file_job(r: Request, file: str) -> OnboardJob fails { ApiError } {
-    let digits: [u8] = if file.starts_with("0x") { file[2..file.len] } else { file }
+    let digits: [u8] = if file.starts_with("0x") { file[2..file.len()] } else { file }
     let id: u64 = parse_hex(digits) ?? 0x1_0000
     if id > 0xFFFF { fail bad_request("${quoted(file)} is not a hex file id") }
     if !is_slot_file(id, PROFILE_FILE) && !is_slot_file(id, LIGHTING_FILE) {

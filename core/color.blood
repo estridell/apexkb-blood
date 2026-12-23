@@ -2,12 +2,12 @@ namespace apexkb_blood
 
 /// A 24-bit RGB color. Written as a `#rrggbb` string in JSON.
 @derive(Copy, Eq, Show)
-pub struct Rgb { r: u8, g: u8, b: u8 }
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
 
 pub const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
 
 /// Text that names no color.
-pub struct BadColor { text: str }
+pub struct BadColor { pub text: str }
 
 /// A named color accepted anywhere a color is parsed.
 priv struct NamedColor { name: str, color: Rgb }
@@ -79,7 +79,7 @@ pub fn Rgb.hex(c: Rgb) -> str {
 
 /// ASCII letters lowered, everything else kept.
 pub fn lower_ascii(s: str) -> str {
-    let out: Vec<u8> = Vec.with_capacity(s.len)
+    let out: Vec<u8> = Vec.with_capacity(s.len())
     let bytes: [u8] = s
     for b in bytes { out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
     std.text.from_utf8_lossy(out.view_of())
@@ -99,14 +99,14 @@ pub fn Rgb.parse(text: str) -> Rgb fails { BadColor } {
         if n.name == t { return n.color }
     }
     let all: [u8] = t
-    let hex: [u8] = if all.len > 0 && all[0] == '#' { all[1..all.len] } else { all }
-    if hex.len != 3 && hex.len != 6 { fail BadColor { text: text.clone() } }
+    let hex: [u8] = if all.len() > 0 && all[0] == '#' { all[1..all.len()] } else { all }
+    if hex.len() != 3 && hex.len() != 6 { fail BadColor { text: text.clone() } }
     let d: [u8; 6] = [0; 6]
-    for i in 0..hex.len {
+    for i in 0..hex.len() {
         let .Some(v) = nibble(hex[i]) else { fail BadColor { text: text.clone() } }
         d[i] = v
     }
-    if hex.len == 3 { return rgb(d[0] * 17, d[1] * 17, d[2] * 17) }
+    if hex.len() == 3 { return rgb(d[0] * 17, d[1] * 17, d[2] * 17) }
     rgb(d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5])
 }
 

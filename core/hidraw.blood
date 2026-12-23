@@ -10,20 +10,20 @@ pub shareable extern service Hid {
 }
 
 /// A read or write that failed, in words.
-pub struct IoFault { why: str }
+pub struct IoFault { pub why: str }
 
 pub fn errno_fault(e: std.os.Errno) -> IoFault { IoFault { why: "${e.message()} (os error ${e.code})" } }
 
 pub struct HidInfo {
     /// `/dev/hidrawN`
-    path: str,
-    vid: u16,
-    pid: u16,
+    pub path: str,
+    pub vid: u16,
+    pub pid: u16,
     /// USB interface number, if the device sits on USB.
-    interface: Option<u8>,
+    pub interface: Option<u8>,
     /// sysfs path of the USB device, shared by all interfaces of one
     /// physical keyboard. Empty when it is not on USB.
-    usb_device: str,
+    pub usb_device: str,
 }
 
 priv const HIDRAW_CLASS: str = "/sys/class/hidraw"
@@ -47,7 +47,7 @@ pub fn parent_dir(path: str) -> view str {
 }
 
 priv fn read_line(path: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    (try std.sys.Fs.read_text(path)).ok()
 }
 
 /// The vendor and product in a `HID_ID=bus:vendor:product` uevent line.
@@ -93,19 +93,19 @@ pub fn hid_open(path: str, write: bool) -> std.os.Fd needs { std.os.Libc } fails
 /// Send an output report. `buf[0]` is the report number (0 if unused).
 pub fn hid_write(fd: std.os.Fd, buf: [u8]) needs { std.os.Libc } fails { IoFault } {
     let n: i64 = try { std.os.Libc.write(fd.borrow().raw_fd(), buf)? } catch { e => fail errno_fault(e) }
-    if n != buf.len.to_i64() { fail IoFault { why: "short hidraw write" } }
+    if n != buf.len().to_i64() { fail IoFault { why: "short hidraw write" } }
 }
 
 /// Send a feature report. `buf[0]` is the report number (0 if unused).
 pub fn hid_send_feature(fd: std.os.Fd, buf: [u8]) needs { Hid } fails { IoFault } {
-    let _ = try { Hid.set_feature(fd.borrow().raw_fd(), hid_request(0x06, buf.len), buf)? } catch { e => fail errno_fault(e) }
+    let _ = try { Hid.set_feature(fd.borrow().raw_fd(), hid_request(0x06, buf.len()), buf)? } catch { e => fail errno_fault(e) }
 }
 
 /// Read a feature report into `buf`. `buf[0]` is the report number to ask
 /// for (0 if unused); the reply overwrites the whole buffer. Returns the
 /// number of bytes received.
 pub fn hid_get_feature(fd: std.os.Fd, mut buf: [u8]) -> u64 needs { Hid } fails { IoFault } {
-    let request: u64 = hid_request(0x07, buf.len)
+    let request: u64 = hid_request(0x07, buf.len())
     let n: i32 = try { Hid.get_feature(fd.borrow().raw_fd(), request, mut buf)? } catch { e => fail errno_fault(e) }
     n.to_u64()
 }
