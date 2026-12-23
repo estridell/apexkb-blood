@@ -26,7 +26,7 @@ priv const FIRST_KEY: u8 = 0x04
 
 /// A set of HID keyboard usages, one bit each.
 @derive(Copy, Eq, Show)
-pub struct KeySet { bits: [u64; 4] }
+pub struct KeySet { pub bits: [u64; 4] }
 
 pub fn KeySet.new() -> KeySet { KeySet { bits: [0, 0, 0, 0] } }
 
@@ -50,7 +50,7 @@ pub fn KeySet.union(a: KeySet, b: KeySet) -> KeySet {
 /// is too short, or a rollover error that says nothing about which keys are
 /// held.
 pub fn parse_boot(report: [u8]) -> Option<KeySet> {
-    if report.len < BOOT_LEN { return .None }
+    if report.len() < BOOT_LEN { return .None }
     let set = KeySet.new()
     for bit in 0..8u8 {
         if (report[0] & (1u8 << bit)) != 0 { set.insert(0xE0 + bit) }
@@ -64,7 +64,7 @@ pub fn parse_boot(report: [u8]) -> Option<KeySet> {
 
 /// Keys held according to an N-key rollover bitmap report.
 pub fn parse_nkro(report: [u8]) -> Option<KeySet> {
-    if report.len < NKRO_LEN { return .None }
+    if report.len() < NKRO_LEN { return .None }
     let set = KeySet.new()
     for i in 0..NKRO_LEN * 8 {
         if (report[i / 8] & (1u8 << (i % 8).to_u8())) != 0 { set.insert(i.to_u8()) }
@@ -74,7 +74,7 @@ pub fn parse_nkro(report: [u8]) -> Option<KeySet> {
 
 /// A key that went down or came up.
 @derive(Copy, Eq, Show)
-pub struct KeyEvent { key: u8, down: bool }
+pub struct KeyEvent { pub key: u8, pub down: bool }
 
 /// The events that turn `old` into `new`, releases first.
 pub fn key_events(old: KeySet, new: KeySet) -> Vec<KeyEvent> {
@@ -92,12 +92,12 @@ pub fn key_events(old: KeySet, new: KeySet) -> Vec<KeyEvent> {
 /// one or both.
 pub linear struct KeyInput {
     /// The control interface this input belongs to.
-    control: str,
-    boot: Option<std.os.Fd>,
-    nkro: Option<std.os.Fd>,
-    boot_held: KeySet,
-    nkro_held: KeySet,
-    poller: std.sys.Poller,
+    pub control: str,
+    pub boot: Option<std.os.Fd>,
+    pub nkro: Option<std.os.Fd>,
+    pub boot_held: KeySet,
+    pub nkro_held: KeySet,
+    pub poller: std.sys.Poller,
 }
 
 priv const BOOT_TOKEN: u64 = 0
@@ -109,7 +109,7 @@ pub fn KeyInput.open(control: str) -> KeyInput needs { std.os.Libc, std.sys.Fs, 
     let all = try { hid_devices()? } catch { e => fail IoFault { why: "${e}" } }
     let usb: str = ""
     for h in all { if h.path == control { usb = h.usb_device.clone() } }
-    if usb.len == 0 { fail IoFault { why: "${control} is not a USB keyboard" } }
+    if usb.len() == 0 { fail IoFault { why: "${control} is not a USB keyboard" } }
     let poller = try { std.sys.Poll.open()? } catch { e => fail IoFault { why: "${e}" } }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let boot = open_input(all, usb, BOOT_INTERFACE, mut poller, BOOT_TOKEN)?

@@ -35,14 +35,14 @@ priv const RESTORE_EVERY: u64 = 250 * NS_PER_MS
 /// What was last written to the keyboard. `.None` means unknown, which
 /// forces a write.
 pub struct Output {
-    lighting: Option<LightingFrame>,
-    oled: Option<Frame>,
-    written: Option<u64>,
-    oled_written: Option<u64>,
+    pub lighting: Option<LightingFrame>,
+    pub oled: Option<Frame>,
+    pub written: Option<u64>,
+    pub oled_written: Option<u64>,
     /// When the board was last restored to onboard lighting under an overlay.
-    restored: Option<u64>,
+    pub restored: Option<u64>,
     /// The overlay holds keys at black until the next restore is allowed.
-    restore_pending: bool,
+    pub restore_pending: bool,
 }
 
 pub fn Output.new() -> Output {
@@ -50,23 +50,25 @@ pub fn Output.new() -> Output {
 }
 
 /// The connected keyboard, if any, and what it shows.
-pub linear struct Board { keyboard: Option<Keyboard>, out: Output }
+pub linear struct Board { pub keyboard: Option<Keyboard>, pub out: Output }
 
 /// The turns of the newest settings on disk, so that a slow save never
 /// replaces a later one.
-pub struct Saved { lighting: u64, oled: u64 }
+@derive(Copy)
+pub struct Saved { pub lighting: u64, pub oled: u64 }
 
 /// Everything the daemon's threads share. `serve` owns it.
+@derive(Copy)
 pub struct Shared {
-    state: view std.sync.Mutex<State>,
-    board: view std.sync.Mutex<Board>,
+    pub state: view std.sync.Mutex<State>,
+    pub board: view std.sync.Mutex<Board>,
     /// Held while settings are written to disk.
-    saved: view std.sync.Mutex<Saved>,
-    store: view Store,
+    pub saved: view std.sync.Mutex<Saved>,
+    pub store: view Store,
     /// Wakes the render or input thread, so it picks up a change to the state
     /// right away instead of at its next scheduled tick.
-    render: Bell,
-    input: view std.sync.Channel<u8>,
+    pub render: Bell,
+    pub input: view std.sync.Channel<u8>,
 }
 
 /// Wakes the render thread through an eventfd, which `serve` owns.
@@ -76,7 +78,7 @@ pub struct Shared {
 /// frame. Not a socket either: with the sysctl `net.core.busy_poll` set, each
 /// `poll` of one spins before it sleeps.
 @derive(Copy)
-pub struct Bell { fd: i32 }
+pub struct Bell { pub fd: i32 }
 
 /// End the current or next `Bell.wait`.
 pub fn Bell.ring(b: Bell) needs { std.os.Libc } { let _ = try std.os.Libc.write(b.fd, [1, 0, 0, 0, 0, 0, 0, 0]) }
@@ -84,7 +86,7 @@ pub fn Bell.ring(b: Bell) needs { std.os.Libc } { let _ = try std.os.Libc.write(
 /// Wait up to `ns`, rounded up to a millisecond, for a ring.
 pub fn Bell.wait(b: Bell, ns: u64) needs { std.os.Libc } {
     let set = std.os.poll_batch(b.fd, std.os.POLLIN)
-    let ready: i32 = try { std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), poll_ms(ns))? } catch { _ => 0 }
+    let ready: i32 = std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), poll_ms(ns)) ?? 0
     if ready == 0 { return }
     let rings: [u8; 8] = [0; 8]
     let _ = try std.os.Libc.read(b.fd, mut rings)

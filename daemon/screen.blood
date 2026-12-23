@@ -6,17 +6,19 @@ namespace apexkb_blood
 @derive(Copy)
 pub struct SysSampler {
     /// Busy and total CPU time at the last sample.
-    prev_cpu: Option<(u64, u64)>,
-    last: Option<u64>,
-    cpu: f32,
-    mem: f32,
+    pub prev_cpu: Option<(u64, u64)>,
+    pub last: Option<u64>,
+    pub cpu: f32,
+    pub mem: f32,
 }
 
 pub fn SysSampler.new() -> SysSampler { SysSampler { prev_cpu: .None, last: .None, cpu: 0.0, mem: 0.0 } }
 
 /// Sample /proc, at most once a second.
 pub fn SysSampler.refresh(mut s: SysSampler, now: u64) needs { std.sys.Fs } {
-    if s.last is .Some(at) && ns_since(at, now) < 1_000_000_000 { return }
+    if s.last is .Some(at) {
+        if ns_since(at, now) < 1_000_000_000 { return }
+    }
     s.last = .Some(now)
     if cpu_times(std.sys.Fs.read_text("/proc/stat") ?? "") is .Some((busy, total)) {
         if s.prev_cpu is .Some((was_busy, was_total)) && total > was_total {
@@ -68,7 +70,7 @@ priv fn draw_bar(mut f: Frame, label: str, value: f32, y: u64) {
     let percent: str = ""
     percent.push_f64((value * 100.0).to_f64(), 0)
     let text: str = "${label} "
-    for _ in percent.len..std.num.max(3u64, percent.len) { text.push(" ") }
+    for _ in percent.len()..std.num.max(3u64, percent.len()) { text.push(" ") }
     draw_text(mut f, "${text}${percent}%", .Left, Area { x: 2, y: y.to_i64(), w: 60, h: 18 })
     f.outline(64, y + 4, 62, 10)
     f.fill(65, y + 5, std.f32.round(60.0 * std.num.clamp(value, 0.0f32, 1.0f32)).to_u64(), 8)

@@ -88,14 +88,14 @@ pub fn format_keys(v: std.json.Value) -> str {
     let used: u64 = 100
     for k in items(v, "keys") {
         let name: str = text_at(k, "name", "?")
-        if used + name.len > 78 {
+        if used + name.len() > 78 {
             out.push("\n")
             used = 0
         } else {
             out.push(" ")
         }
         out.push(name)
-        used += name.len + 1
+        used += name.len() + 1
     }
     out.push("\n\ngroups:")
     for g in items(v, "groups") {
@@ -212,7 +212,7 @@ pub fn format_onboard_edit(v: std.json.Value) -> str {
 
 pub fn hex_dump(bytes: [u8]) -> str {
     let out: str = ""
-    for i in 0..bytes.len {
+    for i in 0..bytes.len() {
         if i % 16 == 0 {
             if i > 0 { out.push("\n") }
             out.push_hex_u64(i, 6)

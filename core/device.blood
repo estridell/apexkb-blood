@@ -37,15 +37,15 @@ priv fn io_failed(e: IoFault) -> KeyboardError { .Io { why: e.why.clone() } }
 
 /// Static facts about a connected keyboard.
 pub struct DeviceInfo {
-    model: Model,
-    firmware: Option<str>,
-    serial: Option<str>,
+    pub model: Model,
+    pub firmware: Option<str>,
+    pub serial: Option<str>,
     /// Its control node, `/dev/hidrawN`.
-    path: str,
+    pub path: str,
 }
 
 /// A connected Apex keyboard, opened on its control interface.
-pub linear struct Keyboard { control: std.os.Fd, info: DeviceInfo }
+pub linear struct Keyboard { pub control: std.os.Fd, pub info: DeviceInfo }
 
 pub fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
 
@@ -57,7 +57,7 @@ pub fn Keyboard.open() -> Keyboard needs { std.os.Libc, Hid, std.sys.Fs } fails 
     let nodes = try { hid_devices()? } catch { e => fail KeyboardError.Io { why: "${e}" } }
     for h in nodes {
         if h.vid != STEELSERIES_VID || h.interface != .Some(CONTROL_INTERFACE) { continue }
-        if model_by_pid(h.pid) is .Some(m) { return Keyboard.open_path(m.clone(), h.path)? }
+        if model_by_pid(h.pid) is .Some(m) { return Keyboard.open_path(m, h.path)? }
     }
     fail KeyboardError.NotFound
 }

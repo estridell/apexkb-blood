@@ -46,8 +46,8 @@ priv fn split_dashes(s: str) -> Vec<str> {
 
 /// A number the parser has checked, as JSON.
 priv fn number(text: str) -> std.json.Value {
-    let digits: str = if text.starts_with("+") { text[1..text.len].clone() } else { text.clone() }
-    let whole: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+    let digits: str = if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let whole: Option<u64> = try std.num.parse_u64(digits)
     if whole is .Some(n) { return jint(n) }
     jfloat32(std.num.parse_f32(digits) ?? 0.0)
 }
@@ -58,8 +58,8 @@ priv fn Parsed.image_query(p: Parsed) -> str {
 
 /// The last part of a path.
 priv fn file_name(path: str) -> str {
-    let from: u64 = try { path.rfind("/")? + 1 } catch { _ => 0 }
-    path[from..path.len].clone()
+    let from: u64 = if (try path.rfind("/")) is .Ok(at) { at + 1 } else { 0 }
+    path[from..path.len()].clone()
 }
 
 priv fn lighting(v: std.json.Value) -> Reply { Reply { value: v.clone(), text: format_lighting(v) } }
@@ -96,7 +96,7 @@ priv fn run_simple(p: Parsed, d: Daemon) -> Reply needs { CliIo } fails { Failed
         },
         "reference" => Reply { text: reference(), value: jstr(reference()) },
         "update" => {
-            let v = update(p.has("check"), p.has("force"))?
+            let v = update(if p.has("check") { .Check } else if p.has("force") { .Force } else { .IfNewer })?
             Reply { text: format_update(v), value: v }
         },
         "raw" => {
@@ -144,7 +144,7 @@ priv fn run_simple(p: Parsed, d: Daemon) -> Reply needs { CliIo } fails { Failed
 priv fn run_raw(p: Parsed, d: Daemon) -> std.json.Value needs { CliIo } fails { Failed } {
     let body: Payload = if p.get("body") is .Some(b) {
         if b.starts_with("@") {
-            .Bytes { bytes: reading(b[1..b.len])? }
+            .Bytes { bytes: reading(b[1..b.len()])? }
         } else {
             .Json { value: std.json.Value.parse(b) ?? fail failed("BODY is not valid JSON (use @FILE for raw bytes)") }
         }
@@ -153,7 +153,7 @@ priv fn run_raw(p: Parsed, d: Daemon) -> std.json.Value needs { CliIo } fails { 
     }
     let path: str = p.text("path")
     // Anything that would end the request line early.
-    for i in 0..path.len { if path.byte(i) <= ' ' { fail failed("PATH must not contain spaces; write them as %20") } }
+    for i in 0..path.len() { if path.byte(i) <= ' ' { fail failed("PATH must not contain spaces; write them as %20") } }
     request(d.socket, upper_ascii(p.text("method")), path, body)?
 }
 

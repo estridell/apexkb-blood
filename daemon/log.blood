@@ -20,7 +20,7 @@ priv fn log_line(at: std.time.Timestamp, level: std.log.Level, msg: str) -> str 
     let t = LocalTime { at: std.time.at_offset(at, 0), offset: 0, unix: 0 }
     let name: str = match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" }
     let line: str = strftime("%Y-%m-%dT%H:%M:%S%.6fZ", t) ?? ""
-    line.push(if name.len < 5 { "  " } else { " " })
+    line.push(if name.len() < 5 { "  " } else { " " })
     line.push(name)
     line.push(" ")
     line.push(msg)

@@ -35,7 +35,7 @@ priv fn newest(releases: Vec<std.json.Value>) -> Option<Release> {
     for r in releases {
         let tag: str = text_at(r, "tag_name", "")
         if is_true(r, "prerelease") || is_true(r, "draft") || !tag.starts_with("v") { continue }
-        let version = semver.Version.parse(tag[1..tag.len].clone()) ?? continue
+        let version = semver.Version.parse(tag[1..tag.len()].clone()) ?? continue
         if best is .Some(b) && version.cmp_precedence(b.version) is .Less | .Equal { continue }
         let assets: Vec<(str, str)> = []
         for a in items(r, "assets") { assets.push((text_at(a, "name", ""), text_at(a, "browser_download_url", ""))) }
@@ -49,9 +49,19 @@ priv fn Release.url(r: Release, name: str) -> str fails { Failed } {
     fail failed("release ${r.tag} has no ${name} asset")
 }
 
-/// Check the latest release and, unless `check_only`, install it over the
+/// When `update` installs the latest release.
+@derive(Copy)
+pub enum UpdateMode {
+    /// Never; only report it.
+    Check
+    IfNewer
+    /// Even if it is not newer.
+    Force
+}
+
+/// Look up the latest release and, if `mode` says so, install it over the
 /// running binary and restart the user service if it is active.
-pub fn update(check_only: bool, force: bool) -> std.json.Value needs { UpdateIo } fails { Failed } {
+pub fn update(mode: UpdateMode) -> std.json.Value needs { UpdateIo } fails { Failed } {
     let exe: str = try { std.sys.Process.self_path()? } catch { e => fail failed("locating the running binary: ${e}") }
     let dir: str = try { make_temp_dir()? } catch { e => fail failed("making a temporary directory: ${e}") }
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -69,7 +79,12 @@ pub fn update(check_only: bool, force: bool) -> std.json.Value needs { UpdateIo 
         ("update_available", jbool(available)),
         ("release_url", jstr(r.page)),
     ]
-    if check_only || !(available || force) {
+    let install: bool = match mode {
+        .Check => false,
+        .IfNewer => available,
+        .Force => true,
+    }
+    if !install {
         report.push(("updated", jbool(false)))
         return jobj(move report)
     }
@@ -79,8 +94,8 @@ pub fn update(check_only: bool, force: bool) -> std.json.Value needs { UpdateIo 
     download(r.url("${name}.sha256")?, "${dir}/sum")?
     download(bin_url, "${dir}/bin")?
     let sum: str = lower_ascii(std.sys.Fs.read_text("${dir}/sum") ?? "")
-    let expected: str = sum[0..sum.find(" ") ?? sum.trim_end().len].clone()
-    if expected.len != 64 { fail failed("release ${r.tag} has a malformed checksum file") }
+    let expected: str = sum[0..sum.find(" ") ?? sum.trim_end().len()].clone()
+    if expected.len() != 64 { fail failed("release ${r.tag} has a malformed checksum file") }
     let bytes = std.sys.Fs.read("${dir}/bin") ?? fail failed("reading the downloaded binary")
     let actual: str = hex(std.crypto.sha256(bytes))
     if actual != expected { fail failed("checksum mismatch for ${name}: expected ${expected}, got ${actual}") }
@@ -114,7 +129,8 @@ priv fn systemctl(args: Vec<str>) -> bool needs { std.sys.Process } {
     let c = std.sys.command("systemctl")
     c.args.push("--user")
     for a in args { c.args.push(a.clone()) }
-    try { std.sys.Process.run_status(c)?.status == .Code(0) } catch { _ => false }
+    let done = std.sys.Process.run_status(c) ?? return false
+    done.status == .Code(0)
 }
 
 test "newest release" {

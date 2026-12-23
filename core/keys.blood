@@ -19,15 +19,15 @@ pub enum Section {
 }
 
 pub struct KeyDef {
-    name: str,
+    pub name: str,
     /// Other accepted names, separated by spaces.
-    aliases: str,
-    code: u8,
-    section: Section,
+    pub aliases: str,
+    pub code: u8,
+    pub section: Section,
     /// Left edge, top edge and width, in key units.
-    x: f32,
-    y: f32,
-    w: f32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
 }
 
 /// Physical form factor, which decides which keys exist.
@@ -145,7 +145,7 @@ pub const KEYS: [KeyDef; 106] = [
 ]
 
 /// A named group usable wherever a key selector is accepted.
-pub struct KeyGroup { name: str, about: str }
+pub struct KeyGroup { pub name: str, pub about: str }
 
 pub const GROUPS: [KeyGroup; 9] = [
     KeyGroup { name: "all", about: "every key on the board" },
@@ -160,7 +160,7 @@ pub const GROUPS: [KeyGroup; 9] = [
 ]
 
 /// A selector token that names no key or group.
-pub struct UnknownKey { name: str }
+pub struct UnknownKey { pub name: str }
 
 pub fn UnknownKey.message(e: UnknownKey) -> str {
     "unknown key or group ${quoted(e.name)} (see `apexkb keys`)"
@@ -194,7 +194,7 @@ pub fn KeyDef.center(k: KeyDef) -> (f32, f32) { (k.x + k.w / 2.0, k.y + 0.5) }
 
 priv fn KeyDef.is_called(k: KeyDef, name: str) -> bool {
     if k.name == name { return true }
-    if k.aliases.len == 0 || name.len == 0 { return false }
+    if k.aliases.len() == 0 || name.len() == 0 { return false }
     let at: u64 = 0
     loop {
         let alias = k.aliases.next_field(" ", mut at) ?? break false
@@ -221,10 +221,10 @@ pub fn key_by_code(code: u8) -> Option<KeyDef> {
 /// Parse up to 8 hex digits, with an optional `+` like Rust's integer
 /// parser accepts. `.None` for anything else.
 pub fn parse_hex(s: [u8]) -> Option<u64> {
-    let from: u64 = if s.len > 1 && s[0] == '+' { 1 } else { 0 }
-    if s.len == from { return .None }
+    let from: u64 = if s.len() > 1 && s[0] == '+' { 1 } else { 0 }
+    if s.len() == from { return .None }
     let v: u64 = 0
-    for i in from..s.len {
+    for i in from..s.len() {
         let .Some(d) = nibble(s[i]) else { return .None }
         v = v * 16 + d.to_u64()
         if v > 0xFFFF_FFFF { return .None }
@@ -238,7 +238,7 @@ pub fn parse_key(name: str) -> Option<u8> {
     let t: str = lower_ascii(name.trim())
     if !t.starts_with("0x") { return .None }
     let bytes: [u8] = t
-    let .Some(v) = parse_hex(bytes[2..bytes.len]) else { return .None }
+    let .Some(v) = parse_hex(bytes[2..bytes.len()]) else { return .None }
     if v > 255 { .None } else { .Some(v.to_u8()) }
 }
 
@@ -256,7 +256,7 @@ pub fn key_name(code: u8) -> str {
 pub fn resolve_keys(selector: str, form: FormFactor) -> Vec<u8> fails { UnknownKey } {
     let out: Vec<u8> = []
     for part in selector.replace(",", " ").split(" ") {
-        if part.len == 0 { continue }
+        if part.len() == 0 { continue }
         for code in resolve_token(part, form)? {
             if !has_code(out.view_of(), code) { out.push(code) }
         }
@@ -306,7 +306,7 @@ test "key names and codes are unique" {
         assert !has_code(codes.view_of(), k.code)
         codes.push(k.code)
         names.push(k.name.clone())
-        for a in k.aliases.split(" ") { if a.len > 0 { names.push(a.clone()) } }
+        for a in k.aliases.split(" ") { if a.len() > 0 { names.push(a.clone()) } }
     }
     for i in 0..names.len() { for j in 0..i { assert names[i] != names[j] } }
 }

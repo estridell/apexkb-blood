@@ -7,7 +7,7 @@ namespace apexkb_blood
 // `oled.json`, so lighting changes do not rewrite image frames. Before an
 // onboard profile slot is written, its old bytes are kept in `onboard/`.
 
-pub struct Store { dir: str }
+pub struct Store { pub dir: str }
 
 pub enum StoreError {
     BadName,
@@ -35,8 +35,8 @@ priv fn Store.state_path(s: Store) -> str { "${s.dir}/state.json" }
 priv fn Store.oled_path(s: Store) -> str { "${s.dir}/oled.json" }
 
 priv fn Store.profile_path(s: Store, name: str) -> str fails { StoreError } {
-    if name.len == 0 || name.len > 64 { fail StoreError.BadName }
-    for i in 0..name.len {
+    if name.len() == 0 || name.len() > 64 { fail StoreError.BadName }
+    for i in 0..name.len() {
         let b: u8 = name.byte(i)
         let word: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
         if !word && b != '-' && b != '_' { fail StoreError.BadName }
@@ -111,7 +111,7 @@ pub fn Store.list_profiles(s: Store) -> Vec<str> needs { std.sys.Fs } fails { St
         }
     }
     let names: Vec<str> = []
-    for e in entries { if e.name.len > 5 && e.name.ends_with(".json") { names.push(e.name[0..e.name.len - 5].clone()) } }
+    for e in entries { if e.name.len() > 5 && e.name.ends_with(".json") { names.push(e.name[0..e.name.len() - 5].clone()) } }
     names.sort()
     names
 }

@@ -66,7 +66,7 @@ priv fn ms_since(at: u64, now: u64) -> f32 {
 /// How strongly the reactive layer covers each key code this tick, from 0
 /// (not at all) to 1 (the reactive color only). `.None` when nothing is lit.
 priv fn reactive_levels(reactive: Reactive, presses: [Press], form: FormFactor, now: u64) -> Option<[f32; 256]> {
-    if presses.len == 0 { return .None }
+    if presses.len() == 0 { return .None }
     let levels: [f32; 256] = [0.0; 256]
     match reactive {
         .Off => return .None,
@@ -110,7 +110,7 @@ pub enum FrameMode {
 /// What the render thread should send for lighting this tick. `colors` is
 /// empty in onboard mode.
 @derive(Eq)
-pub struct LightingFrame { mode: FrameMode, colors: Vec<KeyColor> }
+pub struct LightingFrame { pub mode: FrameMode, pub colors: Vec<KeyColor> }
 
 pub fn LightingFrame.onboard() -> LightingFrame { LightingFrame { mode: .Onboard, colors: [] } }
 
@@ -156,7 +156,7 @@ pub fn render_lighting(lighting: Lighting, presses: [Press], flashes: [Flash], f
     let reactive = reactive_levels(lighting.reactive, presses, form, now)
     let reactive_color: Rgb = match lighting.reactive { .Keys { color, .. } => color, .Ripple { color, .. } => color, .Off => BLACK }
     let size = form.size()
-    let colors: Vec<KeyColor> = Vec.with_capacity(KEYS.len)
+    let colors: Vec<KeyColor> = Vec.with_capacity(KEYS.len())
     for key in KEYS {
         if !form.has(key) { continue }
         let i: u64 = key.code.to_u64()

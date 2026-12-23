@@ -17,7 +17,7 @@ priv const JSON_SHAPE: str = "Failed to deserialize the JSON body into the targe
 /// cannot send here without the browser asking first.
 pub fn Request.json(r: Request) -> std.json.Value fails { ApiError } {
     let kind: str = lower_ascii(r.content_type)
-    let end: u64 = kind.find(";") ?? kind.len
+    let end: u64 = kind.find(";") ?? kind.len()
     let essence: str = kind[0..end].trim().clone()
     if essence != "application/json" && !(essence.starts_with("application/") && essence.ends_with("+json")) {
         fail ApiError { status: 415, why: "Expected request with `Content-Type: application/json`" }
@@ -33,7 +33,7 @@ priv fn parse_body(body: [u8]) -> std.json.Value fails { ApiError } {
 
 /// The value of a query parameter.
 pub fn Request.param(r: Request, key: str) -> Option<str> fails { ApiError } {
-    if r.query.len == 0 { return .None }
+    if r.query.len() == 0 { return .None }
     try { .Some(std.url.query_param(r.query, key)?) } catch {
         NotFound {} => .None,
         std.Malformed { .. } => fail bad_request("malformed query string"),
@@ -132,7 +132,7 @@ pub fn wrong_method(r: Request) -> ApiError { ApiError { status: 405, why: "${r.
 /// The parts of `path` after `prefix`, decoded.
 pub fn path_parts(path: str, prefix: str) -> Vec<str> fails { ApiError } {
     let out: Vec<str> = []
-    let rest: str = path[prefix.len..path.len].clone()
+    let rest: str = path[prefix.len()..path.len()].clone()
     for part in rest.split("/") {
         let text: str = ""
         std.url.decode_segment(part, mut text) ?? fail bad_request("malformed path")
@@ -190,7 +190,7 @@ priv fn list_keys(s: Shared, r: Request) -> std.json.Value fails { ApiError } {
             ("name", jstr(k.name)), ("code", jint(k.code.to_u64())), ("section", jstr(k.section.name())),
             ("x", jfloat32(k.x)), ("y", jfloat32(k.y)), ("w", jfloat32(k.w)),
         ]
-        if k.aliases.len > 0 {
+        if k.aliases.len() > 0 {
             let names: Vec<str> = []
             for a in k.aliases.split(" ") { names.push(a.clone()) }
             pairs.push(("aliases", jtexts(names)))
@@ -405,7 +405,7 @@ priv fn handle_profile(s: Shared, r: Request) -> std.json.Value needs { std.os.L
         if r.method != "POST" { fail wrong_method(r) }
         return s.apply_profile(name)?
     }
-    if parts.len() != 1 || name.len == 0 { fail no_endpoint() }
+    if parts.len() != 1 || name.len() == 0 { fail no_endpoint() }
     match r.method {
         "GET" => {
             let p = try { s.store.load_profile(name)? } catch { e => fail store_failed(e) }

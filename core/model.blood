@@ -4,13 +4,13 @@ pub const STEELSERIES_VID: u16 = 0x1038
 
 /// A keyboard model apexkb knows how to drive.
 pub struct Model {
-    pid: u16,
-    name: str,
-    form: FormFactor,
-    oled: bool,
+    pub pid: u16,
+    pub name: str,
+    pub form: FormFactor,
+    pub oled: bool,
     /// Confirmed working on real hardware. Untested models share the same
     /// (gen 1) protocol and are expected to work.
-    tested: bool,
+    pub tested: bool,
 }
 
 priv const MODELS: [Model; 5] = [

@@ -4,20 +4,12 @@ namespace apexkb_blood
 // saved files use; `json_sorted` puts keys in the order the API answers with.
 
 /// JSON that does not have the shape it should, and why.
-pub struct BadJson { why: str }
+pub struct BadJson { pub why: str }
 
 pub fn jstr(s: str) -> std.json.Value { .Str(s.clone()) }
 pub fn jbool(b: bool) -> std.json.Value { .Bool(b) }
 pub fn jint(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
 pub fn jnull() -> std.json.Value { .Null }
-
-/// A number that always reads as a float (`18.0`, never `18`).
-pub fn jfloat(x: f64) -> std.json.Value {
-    if !std.f64.is_finite(x) { return .Null }
-    let text: str = ""
-    text.push_f64_shortest(x)
-    .Number(std.json.Number { text })
-}
 
 /// The shortest text that reads back as the same `f32`.
 pub fn jfloat32(x: f32) -> std.json.Value {
@@ -187,8 +179,6 @@ pub fn member(v: std.json.Value, key: str) -> std.json.Value {
 }
 
 test "json floats keep their point" {
-    assert jfloat(18.0).encode() == "18.0"
-    assert jfloat(0.1f32.to_f64()).encode() == "0.10000000149011612"
     assert jfloat32(0.1).encode() == "0.1"
     assert jfloat32(20.0).encode() == "20.0"
 }

@@ -161,13 +161,13 @@ pub fn Reactive.from_json(v: std.json.Value) -> Reactive fails { BadJson } {
 
 /// Persistent lighting configuration.
 pub struct Lighting {
-    effect: Effect,
+    pub effect: Effect,
     /// Per-key colors painted over the effect, in order of key code.
-    keys: Vec<KeyColor>,
+    pub keys: Vec<KeyColor>,
     /// Response to key presses, painted over the overrides.
-    reactive: Reactive,
+    pub reactive: Reactive,
     /// Global brightness, 0-100. Applied in software.
-    brightness: u8,
+    pub brightness: u8,
 }
 
 pub fn Lighting.new() -> Lighting { Lighting { effect: .Onboard, keys: [], reactive: .Off, brightness: 100 } }
@@ -294,7 +294,7 @@ pub fn OledMode.from_json(v: std.json.Value) -> OledMode fails { BadJson } {
 pub fn OledMode.is_animated(m: OledMode) -> bool { if m is .Image { frames, .. } { frames.len() > 1 } else { false } }
 
 /// Everything that is saved to disk and in profiles.
-pub struct Settings { lighting: Lighting, oled: OledMode }
+pub struct Settings { pub lighting: Lighting, pub oled: OledMode }
 
 pub fn Settings.new() -> Settings { Settings { lighting: Lighting.new(), oled: .Sysinfo } }
 
@@ -314,12 +314,12 @@ pub const MAX_FLASHES: u64 = 64
 /// A temporary highlight that expires on its own. Times here and below are
 /// monotonic nanoseconds.
 pub struct Flash {
-    keys: Vec<u8>,
-    color: Rgb,
-    started: u64,
-    until: u64,
+    pub keys: Vec<u8>,
+    pub color: Rgb,
+    pub started: u64,
+    pub until: u64,
     /// Toggle on/off at this interval instead of holding steady.
-    blink_ms: Option<u32>,
+    pub blink_ms: Option<u32>,
 }
 
 /// Most key presses remembered at once. A new one beyond this drops the
@@ -330,35 +330,35 @@ pub const MAX_PRESSES: u64 = 128
 /// only, and only while it still lights something.
 @derive(Copy)
 pub struct Press {
-    key: u8,
-    at: u64,
+    pub key: u8,
+    pub at: u64,
     /// `.None` while the key is held.
-    released: Option<u64>,
+    pub released: Option<u64>,
 }
 
-pub struct Notification { text: str, until: u64 }
+pub struct Notification { pub text: str, pub until: u64 }
 
 /// Shared between the API and the render and input threads.
 pub struct State {
-    settings: Settings,
-    flashes: Vec<Flash>,
+    pub settings: Settings,
+    pub flashes: Vec<Flash>,
     /// Recent key presses, oldest first, for the reactive layer. Never
     /// logged, saved or served by the API.
-    presses: Vec<Press>,
-    notification: Option<Notification>,
+    pub presses: Vec<Press>,
+    pub notification: Option<Notification>,
     /// Set by the render thread.
-    device: Option<DeviceInfo>,
-    last_error: Option<str>,
+    pub device: Option<DeviceInfo>,
+    pub last_error: Option<str>,
     /// Last lighting and OLED frame computed by the render thread. The
     /// lighting leaves out the reactive layer.
-    frame_lighting: LightingFrame,
-    frame_oled: Option<Frame>,
+    pub frame_lighting: LightingFrame,
+    pub frame_oled: Option<Frame>,
     /// When the OLED mode last changed; animations play from here.
-    oled_since: Option<u64>,
+    pub oled_since: Option<u64>,
     /// Counts the changes to `settings`.
-    turn: u64,
+    pub turn: u64,
     /// The daemon is shutting down.
-    stopping: bool,
+    pub stopping: bool,
 }
 
 pub fn State.new(move settings: Settings) -> State {
@@ -392,13 +392,13 @@ pub fn State.expire(mut s: State, now: u64) {
 }
 
 pub fn State.add_flash(mut s: State, move flash: Flash) {
-    while s.flashes.len() >= MAX_FLASHES { let _ = try s.flashes.remove(0) }
+    if s.flashes.len() >= MAX_FLASHES { let _ = try s.flashes.remove(0) }
     s.flashes.push(move flash)
 }
 
 /// Record a key press for the reactive layer.
 pub fn State.press(mut s: State, key: u8, at: u64) {
-    while s.presses.len() >= MAX_PRESSES { let _ = try s.presses.remove(0) }
+    if s.presses.len() >= MAX_PRESSES { let _ = try s.presses.remove(0) }
     s.presses.push(Press { key, at, released: .None })
 }
 

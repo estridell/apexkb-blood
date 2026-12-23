@@ -8,7 +8,7 @@ namespace apexkb_blood
 
 /// A fixed-width font: glyph size, and where its bitmap starts in `FONT_BITS`.
 @derive(Copy)
-pub struct Font { w: u64, h: u64, at: u64 }
+pub struct Font { pub w: u64, pub h: u64, pub at: u64 }
 
 /// Fonts from largest to smallest; text layout picks the largest that fits.
 pub const FONTS: [Font; 6] = [
