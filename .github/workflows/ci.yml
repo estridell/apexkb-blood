@@ -1,0 +1,128 @@
+# Checks every PR. Every push to main also publishes a GitHub release.
+#
+# Versions are MAJOR.MINOR.N: MAJOR.MINOR comes from VERSION in
+# daemon/serve.blood, and N counts releases on that line (the next free
+# vMAJOR.MINOR.N tag). Change 0.1.0-dev to 0.2.0-dev there to start a new line at
+# N = 0.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  # Superseded PR runs are cancelled. Each push to main gets its own group so
+  # none is ever cancelled or dropped from the queue: every merge is released.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: 0.0.19
+  RELEASE: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh /tmp/install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to reserve the release tag
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh /tmp/install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: sudo apt-get install -y musl-dev
+      - name: Pick the version
+        id: version
+        run: |
+          line=$(sed -n 's/^pub const VERSION: str = "\([0-9]*\.[0-9]*\)\..*/\1/p' daemon/serve.blood)
+          next() {
+            last=$(git ls-remote --tags --refs origin "refs/tags/v$line.*" |
+              sed 's|.*/v||' | cut -d. -f3 | sort -n | tail -1)
+            echo "$line.$(( ${last:--1} + 1 ))"
+          }
+          version=$(next)
+          if [ "$RELEASE" = true ]; then
+            # Reserve the tag now. Main runs are not serialized, so another run
+            # may take the same number; the push then fails and we try the next.
+            for _ in 1 2 3 4 5; do
+              git push -q origin "$GITHUB_SHA:refs/tags/v$version" && break
+              version=$(next)
+            done
+            git ls-remote --exit-code origin "refs/tags/v$version" | grep -q "^$GITHUB_SHA" ||
+              { echo "could not reserve a release tag"; exit 1; }
+            echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release version: $version"
+      - name: Build
+        env:
+          # PR builds keep the -dev version; only releases get the real one.
+          VERSION: ${{ env.RELEASE == 'true' && steps.version.outputs.version || '' }}
+        run: |
+          blood pkg fetch
+          tools/release.sh dist "$VERSION"
+          file dist/apexkb-x86_64-linux
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  release:
+    needs: [check, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Publish v${{ needs.build.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes
+          # Runs can finish out of order, leaving GitHub's Latest badge on an
+          # older release. Nothing depends on it: `apexkb update` and
+          # install.sh pick the highest version from the release list.
+
+  # A run that reserved a tag but did not publish frees it again.
+  unreserve:
+    needs: [check, build, release]
+    if: always() && needs.build.outputs.tag != '' && needs.release.result != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG"

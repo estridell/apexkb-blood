@@ -1,0 +1,138 @@
+namespace apexkb_blood
+
+// Minimal Linux hidraw access: sysfs enumeration plus feature and output report I/O.
+
+/// `ioctl`, for the two hidraw requests that move feature reports. The
+/// request number carries the buffer's length.
+pub shareable extern service Hid {
+    fn set_feature(fd: i32, request: u64, ...@ptr buf: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+    fn get_feature(fd: i32, request: u64, ...@ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+/// A read or write that failed, in words.
+pub struct IoFault { why: str }
+
+pub fn errno_fault(e: std.os.Errno) -> IoFault { IoFault { why: "${e.message()} (os error ${e.code})" } }
+
+pub struct HidInfo {
+    /// `/dev/hidrawN`
+    path: str,
+    vid: u16,
+    pid: u16,
+    /// USB interface number, if the device sits on USB.
+    interface: Option<u8>,
+    /// sysfs path of the USB device, shared by all interfaces of one
+    /// physical keyboard. Empty when it is not on USB.
+    usb_device: str,
+}
+
+priv const HIDRAW_CLASS: str = "/sys/class/hidraw"
+
+/// List every hidraw node on the system, ordered by path.
+pub fn hid_devices() -> Vec<HidInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(HIDRAW_CLASS)? { names.push(e.name.clone()) }
+    names.sort()
+    let out: Vec<HidInfo> = []
+    for n in names {
+        if describe_hid(n) is .Some(info) { out.push(info.clone()) }
+    }
+    out
+}
+
+/// Everything before the last `/`.
+pub fn parent_dir(path: str) -> view str {
+    let at: u64 = path.rfind("/") ?? 0
+    path[0..at]
+}
+
+priv fn read_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+/// The vendor and product in a `HID_ID=bus:vendor:product` uevent line.
+priv fn hid_ids(uevent: str) -> Option<(u16, u16)> {
+    for line in uevent.lines() {
+        if !line.starts_with("HID_ID=") { continue }
+        let parts = line.split(":")
+        if parts.len() != 3 { continue }
+        let .Some(vid) = parse_hex(parts[1]) else { return .None }
+        let .Some(pid) = parse_hex(parts[2]) else { return .None }
+        return .Some((vid.to_u16(), pid.to_u16()))
+    }
+    .None
+}
+
+priv fn describe_hid(node: str) -> Option<HidInfo> needs { std.sys.Fs } {
+    let dev: str = "${HIDRAW_CLASS}/${node}/device"
+    let .Some(uevent) = read_line("${dev}/uevent") else { return .None }
+    let .Some((vid, pid)) = hid_ids(uevent) else { return .None }
+    // .../<usb device>/<usb interface>/<hid device>/hidraw/hidrawN; the interface number lives on
+    // the USB interface directory above the HID device.
+    let info = HidInfo { path: "/dev/${node}", vid, pid, interface: .None, usb_device: "" }
+    let real: str = std.sys.Fs.resolve(dev) ?? return .Some(info)
+    let usb_interface: str = parent_dir(real).to_owned()
+    if read_line("${usb_interface}/bInterfaceNumber") is .Some(n) {
+        if parse_hex(n.trim()) is .Some(v) {
+            info.interface = .Some(v.to_u8())
+            info.usb_device = parent_dir(usb_interface).to_owned()
+        }
+    }
+    .Some(info)
+}
+
+/// The request number for hidraw feature ioctl `nr` with a `len` byte buffer.
+priv fn hid_request(nr: u64, len: u64) -> u64 { (3u64 << 30) | (len << 16) | (0x48u64 << 8) | nr }
+
+/// Open a hidraw node, for reading only or for reading and writing.
+pub fn hid_open(path: str, write: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let flags: i32 = if write { std.os.O_RDWR } else { std.os.O_RDONLY }
+    std.os.open_bytes(path, flags | std.os.O_CLOEXEC, 0)?
+}
+
+/// Send an output report. `buf[0]` is the report number (0 if unused).
+pub fn hid_write(fd: std.os.Fd, buf: [u8]) needs { std.os.Libc } fails { IoFault } {
+    let n: i64 = try { std.os.Libc.write(fd.borrow().raw_fd(), buf)? } catch { e => fail errno_fault(e) }
+    if n != buf.len.to_i64() { fail IoFault { why: "short hidraw write" } }
+}
+
+/// Send a feature report. `buf[0]` is the report number (0 if unused).
+pub fn hid_send_feature(fd: std.os.Fd, buf: [u8]) needs { Hid } fails { IoFault } {
+    let _ = try { Hid.set_feature(fd.borrow().raw_fd(), hid_request(0x06, buf.len), buf)? } catch { e => fail errno_fault(e) }
+}
+
+/// Read a feature report into `buf`. `buf[0]` is the report number to ask
+/// for (0 if unused); the reply overwrites the whole buffer. Returns the
+/// number of bytes received.
+pub fn hid_get_feature(fd: std.os.Fd, mut buf: [u8]) -> u64 needs { Hid } fails { IoFault } {
+    let request: u64 = hid_request(0x07, buf.len)
+    let n: i32 = try { Hid.get_feature(fd.borrow().raw_fd(), request, mut buf)? } catch { e => fail errno_fault(e) }
+    n.to_u64()
+}
+
+/// Read one input report, waiting at most `timeout_ms`. `.None` when none
+/// arrived.
+pub fn hid_read(fd: std.os.Fd, mut buf: [u8], timeout_ms: i32) -> Option<u64> needs { std.os.Libc } fails { IoFault } {
+    let set = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+    let ready: i32 = try { std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), timeout_ms)? } catch { e => fail errno_fault(e) }
+    if ready == 0 { return .None }
+    let n: u64 = try { fd.read(mut buf)? } catch { e => fail errno_fault(e) }
+    .Some(n)
+}
+
+/// Discard any queued input reports.
+pub fn hid_drain(fd: std.os.Fd) needs { std.os.Libc } fails { IoFault } {
+    let buf: [u8; 64] = [0; 64]
+    while hid_read(fd, mut buf, 0)? is .Some(_) {}
+}
+
+test "hid request numbers match the kernel's macros" {
+    // HIDIOCSFEATURE(643) and HIDIOCGFEATURE(643)
+    assert hid_request(0x06, 643) == 0xC283_4806
+    assert hid_request(0x07, 643) == 0xC283_4807
+}
+
+test "hid ids come from the uevent file" {
+    assert hid_ids("DRIVER=hid\nHID_ID=0003:00001038:00001618\nHID_NAME=x\n") == .Some((0x1038u16, 0x1618u16))
+    assert hid_ids("HID_NAME=x\n") is .None
+}

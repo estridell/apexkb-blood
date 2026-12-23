@@ -1,0 +1,337 @@
+namespace apexkb_blood
+
+// Key names, LED codes and physical positions.
+//
+// The Apex lighting protocol addresses LEDs by (mostly) HID usage codes, so a key's LED code is
+// the same byte the key sends when pressed. Positions are in key units (1u = one alphanumeric
+// key) and drive spatial effects as well as GUI rendering.
+
+@derive(Copy, Eq, Show)
+pub enum Section {
+    /// Function row, alphanumerics and modifiers.
+    Main,
+    /// Print screen cluster, navigation cluster and arrows.
+    Nav,
+    /// Keys only present on ISO layouts.
+    Iso,
+    /// Numeric keypad (full-size boards only).
+    Numpad,
+}
+
+pub struct KeyDef {
+    name: str,
+    /// Other accepted names, separated by spaces.
+    aliases: str,
+    code: u8,
+    section: Section,
+    /// Left edge, top edge and width, in key units.
+    x: f32,
+    y: f32,
+    w: f32,
+}
+
+/// Physical form factor, which decides which keys exist.
+@derive(Copy, Eq, Show)
+pub enum FormFactor { Full, Tkl }
+
+/// Every addressable key across Apex 7 / Apex 7 TKL layouts.
+pub const KEYS: [KeyDef; 106] = [
+    KeyDef { name: "esc", aliases: "escape", code: 0x29, section: .Main, x: 0.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "f1", aliases: "", code: 0x3A, section: .Main, x: 2.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "f2", aliases: "", code: 0x3B, section: .Main, x: 3.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "f3", aliases: "", code: 0x3C, section: .Main, x: 4.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "f4", aliases: "", code: 0x3D, section: .Main, x: 5.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "f5", aliases: "", code: 0x3E, section: .Main, x: 6.5, y: 0.0, w: 1.0 },
+    KeyDef { name: "f6", aliases: "", code: 0x3F, section: .Main, x: 7.5, y: 0.0, w: 1.0 },
+    KeyDef { name: "f7", aliases: "", code: 0x40, section: .Main, x: 8.5, y: 0.0, w: 1.0 },
+    KeyDef { name: "f8", aliases: "", code: 0x41, section: .Main, x: 9.5, y: 0.0, w: 1.0 },
+    KeyDef { name: "f9", aliases: "", code: 0x42, section: .Main, x: 11.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "f10", aliases: "", code: 0x43, section: .Main, x: 12.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "f11", aliases: "", code: 0x44, section: .Main, x: 13.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "f12", aliases: "", code: 0x45, section: .Main, x: 14.0, y: 0.0, w: 1.0 },
+    KeyDef { name: "prtsc", aliases: "printscreen print", code: 0x46, section: .Nav, x: 15.25, y: 0.0, w: 1.0 },
+    KeyDef { name: "scrlk", aliases: "scrolllock", code: 0x47, section: .Nav, x: 16.25, y: 0.0, w: 1.0 },
+    KeyDef { name: "pause", aliases: "break", code: 0x48, section: .Nav, x: 17.25, y: 0.0, w: 1.0 },
+    KeyDef { name: "grave", aliases: "` tilde backtick", code: 0x35, section: .Main, x: 0.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "1", aliases: "", code: 0x1E, section: .Main, x: 1.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "2", aliases: "", code: 0x1F, section: .Main, x: 2.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "3", aliases: "", code: 0x20, section: .Main, x: 3.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "4", aliases: "", code: 0x21, section: .Main, x: 4.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "5", aliases: "", code: 0x22, section: .Main, x: 5.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "6", aliases: "", code: 0x23, section: .Main, x: 6.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "7", aliases: "", code: 0x24, section: .Main, x: 7.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "8", aliases: "", code: 0x25, section: .Main, x: 8.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "9", aliases: "", code: 0x26, section: .Main, x: 9.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "0", aliases: "", code: 0x27, section: .Main, x: 10.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "minus", aliases: "-", code: 0x2D, section: .Main, x: 11.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "equal", aliases: "= equals", code: 0x2E, section: .Main, x: 12.0, y: 1.5, w: 1.0 },
+    KeyDef { name: "backspace", aliases: "bksp", code: 0x2A, section: .Main, x: 13.0, y: 1.5, w: 2.0 },
+    KeyDef { name: "insert", aliases: "ins", code: 0x49, section: .Nav, x: 15.25, y: 1.5, w: 1.0 },
+    KeyDef { name: "home", aliases: "", code: 0x4A, section: .Nav, x: 16.25, y: 1.5, w: 1.0 },
+    KeyDef { name: "pgup", aliases: "pageup", code: 0x4B, section: .Nav, x: 17.25, y: 1.5, w: 1.0 },
+    KeyDef { name: "tab", aliases: "", code: 0x2B, section: .Main, x: 0.0, y: 2.5, w: 1.5 },
+    KeyDef { name: "q", aliases: "", code: 0x14, section: .Main, x: 1.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "w", aliases: "", code: 0x1A, section: .Main, x: 2.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "e", aliases: "", code: 0x08, section: .Main, x: 3.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "r", aliases: "", code: 0x15, section: .Main, x: 4.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "t", aliases: "", code: 0x17, section: .Main, x: 5.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "y", aliases: "", code: 0x1C, section: .Main, x: 6.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "u", aliases: "", code: 0x18, section: .Main, x: 7.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "i", aliases: "", code: 0x0C, section: .Main, x: 8.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "o", aliases: "", code: 0x12, section: .Main, x: 9.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "p", aliases: "", code: 0x13, section: .Main, x: 10.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "lbracket", aliases: "[", code: 0x2F, section: .Main, x: 11.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "rbracket", aliases: "]", code: 0x30, section: .Main, x: 12.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "backslash", aliases: "\\", code: 0x31, section: .Main, x: 13.5, y: 2.5, w: 1.5 },
+    KeyDef { name: "delete", aliases: "del", code: 0x4C, section: .Nav, x: 15.25, y: 2.5, w: 1.0 },
+    KeyDef { name: "end", aliases: "", code: 0x4D, section: .Nav, x: 16.25, y: 2.5, w: 1.0 },
+    KeyDef { name: "pgdn", aliases: "pagedown", code: 0x4E, section: .Nav, x: 17.25, y: 2.5, w: 1.0 },
+    KeyDef { name: "capslock", aliases: "caps", code: 0x39, section: .Main, x: 0.0, y: 3.5, w: 1.75 },
+    KeyDef { name: "a", aliases: "", code: 0x04, section: .Main, x: 1.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "s", aliases: "", code: 0x16, section: .Main, x: 2.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "d", aliases: "", code: 0x07, section: .Main, x: 3.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "f", aliases: "", code: 0x09, section: .Main, x: 4.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "g", aliases: "", code: 0x0A, section: .Main, x: 5.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "h", aliases: "", code: 0x0B, section: .Main, x: 6.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "j", aliases: "", code: 0x0D, section: .Main, x: 7.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "k", aliases: "", code: 0x0E, section: .Main, x: 8.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "l", aliases: "", code: 0x0F, section: .Main, x: 9.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "semicolon", aliases: ";", code: 0x33, section: .Main, x: 10.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "quote", aliases: "' apostrophe", code: 0x34, section: .Main, x: 11.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "iso_hash", aliases: "nonus_hash", code: 0x32, section: .Iso, x: 12.75, y: 3.5, w: 1.0 },
+    KeyDef { name: "enter", aliases: "return", code: 0x28, section: .Main, x: 12.75, y: 3.5, w: 2.25 },
+    KeyDef { name: "lshift", aliases: "shift", code: 0xE1, section: .Main, x: 0.0, y: 4.5, w: 2.25 },
+    KeyDef { name: "iso_backslash", aliases: "nonus_backslash", code: 0x64, section: .Iso, x: 1.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "z", aliases: "", code: 0x1D, section: .Main, x: 2.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "x", aliases: "", code: 0x1B, section: .Main, x: 3.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "c", aliases: "", code: 0x06, section: .Main, x: 4.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "v", aliases: "", code: 0x19, section: .Main, x: 5.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "b", aliases: "", code: 0x05, section: .Main, x: 6.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "n", aliases: "", code: 0x11, section: .Main, x: 7.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "m", aliases: "", code: 0x10, section: .Main, x: 8.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "comma", aliases: ",", code: 0x36, section: .Main, x: 9.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "period", aliases: ". dot", code: 0x37, section: .Main, x: 10.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "slash", aliases: "/", code: 0x38, section: .Main, x: 11.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "rshift", aliases: "", code: 0xE5, section: .Main, x: 12.25, y: 4.5, w: 2.75 },
+    KeyDef { name: "up", aliases: "", code: 0x52, section: .Nav, x: 16.25, y: 4.5, w: 1.0 },
+    KeyDef { name: "lctrl", aliases: "ctrl control", code: 0xE0, section: .Main, x: 0.0, y: 5.5, w: 1.25 },
+    KeyDef { name: "lwin", aliases: "win super lgui meta", code: 0xE3, section: .Main, x: 1.25, y: 5.5, w: 1.25 },
+    KeyDef { name: "lalt", aliases: "alt", code: 0xE2, section: .Main, x: 2.5, y: 5.5, w: 1.25 },
+    KeyDef { name: "space", aliases: "", code: 0x2C, section: .Main, x: 3.75, y: 5.5, w: 6.25 },
+    KeyDef { name: "ralt", aliases: "altgr", code: 0xE6, section: .Main, x: 10.0, y: 5.5, w: 1.25 },
+    KeyDef { name: "fn", aliases: "steelseries ss", code: 0xF0, section: .Main, x: 11.25, y: 5.5, w: 1.25 },
+    KeyDef { name: "menu", aliases: "rwin rgui app", code: 0xE7, section: .Main, x: 12.5, y: 5.5, w: 1.25 },
+    KeyDef { name: "rctrl", aliases: "", code: 0xE4, section: .Main, x: 13.75, y: 5.5, w: 1.25 },
+    KeyDef { name: "left", aliases: "", code: 0x50, section: .Nav, x: 15.25, y: 5.5, w: 1.0 },
+    KeyDef { name: "down", aliases: "", code: 0x51, section: .Nav, x: 16.25, y: 5.5, w: 1.0 },
+    KeyDef { name: "right", aliases: "", code: 0x4F, section: .Nav, x: 17.25, y: 5.5, w: 1.0 },
+    KeyDef { name: "numlock", aliases: "", code: 0x53, section: .Numpad, x: 18.5, y: 1.5, w: 1.0 },
+    KeyDef { name: "kp_slash", aliases: "kp_divide", code: 0x54, section: .Numpad, x: 19.5, y: 1.5, w: 1.0 },
+    KeyDef { name: "kp_star", aliases: "kp_multiply", code: 0x55, section: .Numpad, x: 20.5, y: 1.5, w: 1.0 },
+    KeyDef { name: "kp_minus", aliases: "", code: 0x56, section: .Numpad, x: 21.5, y: 1.5, w: 1.0 },
+    KeyDef { name: "kp7", aliases: "", code: 0x5F, section: .Numpad, x: 18.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "kp8", aliases: "", code: 0x60, section: .Numpad, x: 19.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "kp9", aliases: "", code: 0x61, section: .Numpad, x: 20.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "kp_plus", aliases: "", code: 0x57, section: .Numpad, x: 21.5, y: 2.5, w: 1.0 },
+    KeyDef { name: "kp4", aliases: "", code: 0x5C, section: .Numpad, x: 18.5, y: 3.5, w: 1.0 },
+    KeyDef { name: "kp5", aliases: "", code: 0x5D, section: .Numpad, x: 19.5, y: 3.5, w: 1.0 },
+    KeyDef { name: "kp6", aliases: "", code: 0x5E, section: .Numpad, x: 20.5, y: 3.5, w: 1.0 },
+    KeyDef { name: "kp1", aliases: "", code: 0x59, section: .Numpad, x: 18.5, y: 4.5, w: 1.0 },
+    KeyDef { name: "kp2", aliases: "", code: 0x5A, section: .Numpad, x: 19.5, y: 4.5, w: 1.0 },
+    KeyDef { name: "kp3", aliases: "", code: 0x5B, section: .Numpad, x: 20.5, y: 4.5, w: 1.0 },
+    KeyDef { name: "kp_enter", aliases: "", code: 0x58, section: .Numpad, x: 21.5, y: 4.5, w: 1.0 },
+    KeyDef { name: "kp0", aliases: "", code: 0x62, section: .Numpad, x: 18.5, y: 5.5, w: 2.0 },
+    KeyDef { name: "kp_dot", aliases: "kp_period", code: 0x63, section: .Numpad, x: 20.5, y: 5.5, w: 1.0 },
+]
+
+/// A named group usable wherever a key selector is accepted.
+pub struct KeyGroup { name: str, about: str }
+
+pub const GROUPS: [KeyGroup; 9] = [
+    KeyGroup { name: "all", about: "every key on the board" },
+    KeyGroup { name: "letters", about: "a-z" },
+    KeyGroup { name: "numbers", about: "number row 0-9" },
+    KeyGroup { name: "fkeys", about: "f1-f12" },
+    KeyGroup { name: "wasd", about: "w a s d" },
+    KeyGroup { name: "arrows", about: "up down left right" },
+    KeyGroup { name: "nav", about: "print screen, navigation cluster and arrows" },
+    KeyGroup { name: "modifiers", about: "shift, ctrl, alt, win, fn, menu" },
+    KeyGroup { name: "numpad", about: "numeric keypad" },
+]
+
+/// A selector token that names no key or group.
+pub struct UnknownKey { name: str }
+
+pub fn UnknownKey.message(e: UnknownKey) -> str {
+    "unknown key or group ${quoted(e.name)} (see `apexkb keys`)"
+}
+
+pub fn Section.name(s: Section) -> str {
+    match s { .Main => "main", .Nav => "nav", .Iso => "iso", .Numpad => "numpad" }
+}
+
+pub fn FormFactor.name(f: FormFactor) -> str {
+    match f { .Full => "full", .Tkl => "tkl" }
+}
+
+pub fn FormFactor.parse(s: str) -> Option<FormFactor> {
+    if s == "full" { return .Some(.Full) }
+    if s == "tkl" { return .Some(.Tkl) }
+    .None
+}
+
+/// Whether `k` exists on this form factor. ISO-only keys always count;
+/// lighting a key that does not exist is harmless.
+pub fn FormFactor.has(f: FormFactor, k: KeyDef) -> bool { f == .Full || k.section != .Numpad }
+
+/// Overall size in key units, `(width, height)`.
+pub fn FormFactor.size(f: FormFactor) -> (f32, f32) {
+    match f { .Full => (22.5, 6.5), .Tkl => (18.25, 6.5) }
+}
+
+/// Center point, in key units.
+pub fn KeyDef.center(k: KeyDef) -> (f32, f32) { (k.x + k.w / 2.0, k.y + 0.5) }
+
+priv fn KeyDef.is_called(k: KeyDef, name: str) -> bool {
+    if k.name == name { return true }
+    if k.aliases.len == 0 || name.len == 0 { return false }
+    let at: u64 = 0
+    loop {
+        let alias = k.aliases.next_field(" ", mut at) ?? break false
+        if alias == name { break true }
+    }
+}
+
+/// Look up a key by name or alias, ignoring case.
+pub fn find_key(name: str) -> Option<KeyDef> {
+    let n: str = lower_ascii(name.trim())
+    for k in KEYS {
+        if k.is_called(n) { return .Some(k.clone()) }
+    }
+    .None
+}
+
+pub fn key_by_code(code: u8) -> Option<KeyDef> {
+    for k in KEYS {
+        if k.code == code { return .Some(k.clone()) }
+    }
+    .None
+}
+
+/// Parse up to 8 hex digits, with an optional `+` like Rust's integer
+/// parser accepts. `.None` for anything else.
+pub fn parse_hex(s: [u8]) -> Option<u64> {
+    let from: u64 = if s.len > 1 && s[0] == '+' { 1 } else { 0 }
+    if s.len == from { return .None }
+    let v: u64 = 0
+    for i in from..s.len {
+        let .Some(d) = nibble(s[i]) else { return .None }
+        v = v * 16 + d.to_u64()
+        if v > 0xFFFF_FFFF { return .None }
+    }
+    .Some(v)
+}
+
+/// Parse a single key name, alias or raw code (`0x87`); no groups.
+pub fn parse_key(name: str) -> Option<u8> {
+    if find_key(name) is .Some(k) { return .Some(k.code) }
+    let t: str = lower_ascii(name.trim())
+    if !t.starts_with("0x") { return .None }
+    let bytes: [u8] = t
+    let .Some(v) = parse_hex(bytes[2..bytes.len]) else { return .None }
+    if v > 255 { .None } else { .Some(v.to_u8()) }
+}
+
+/// The key's name, or `0xNN` for codes without one.
+pub fn key_name(code: u8) -> str {
+    if key_by_code(code) is .Some(k) { return k.name.clone() }
+    let s: str = "0x"
+    s.push_hex_u64(code.to_u64(), 2)
+    s
+}
+
+/// Resolve a selector into LED codes. A selector is a comma- or
+/// space-separated list of key names, aliases, raw codes (`0x87`) and
+/// group names (`wasd`, `fkeys`, `all`, ...).
+pub fn resolve_keys(selector: str, form: FormFactor) -> Vec<u8> fails { UnknownKey } {
+    let out: Vec<u8> = []
+    for part in selector.replace(",", " ").split(" ") {
+        if part.len == 0 { continue }
+        for code in resolve_token(part, form)? {
+            if !has_code(out.view_of(), code) { out.push(code) }
+        }
+    }
+    out
+}
+
+pub fn has_code(codes: [u8], code: u8) -> bool {
+    for c in codes { if c == code { return true } }
+    false
+}
+
+priv fn in_group(group: str, k: KeyDef) -> Option<bool> {
+    let c: u8 = k.code
+    match group {
+        "all" => .Some(true),
+        "letters" => .Some(c >= 0x04 && c <= 0x1D),
+        "numbers" => .Some(c >= 0x1E && c <= 0x27),
+        "fkeys" => .Some(c >= 0x3A && c <= 0x45),
+        "arrows" => .Some(c >= 0x4F && c <= 0x52),
+        "nav" => .Some(k.section == .Nav),
+        "modifiers" => .Some(c >= 0xE0),
+        "numpad" => .Some(k.section == .Numpad),
+        _ => .None,
+    }
+}
+
+priv fn resolve_token(token: str, form: FormFactor) -> Vec<u8> fails { UnknownKey } {
+    let t: str = lower_ascii(token.trim())
+    if t == "wasd" { return [0x1A, 0x04, 0x16, 0x07] }
+    let out: Vec<u8> = []
+    if in_group(t, KEYS[0]) is .Some(_) {
+        for k in KEYS {
+            if form.has(k) && (in_group(t, k) ?? false) { out.push(k.code) }
+        }
+        return out
+    }
+    let .Some(code) = parse_key(t) else { fail UnknownKey { name: token.clone() } }
+    out.push(code)
+    out
+}
+
+test "key names and codes are unique" {
+    let names: Vec<str> = []
+    let codes: Vec<u8> = []
+    for k in KEYS {
+        assert !has_code(codes.view_of(), k.code)
+        codes.push(k.code)
+        names.push(k.name.clone())
+        for a in k.aliases.split(" ") { if a.len > 0 { names.push(a.clone()) } }
+    }
+    for i in 0..names.len() { for j in 0..i { assert names[i] != names[j] } }
+}
+
+test "resolves key selectors" {
+    let r = resolve_keys("wasd, esc 0x87", .Tkl)?
+    assert r.len() == 6
+    assert r[4] == 0x29
+    assert r[5] == 0x87
+    let w = resolve_keys("W,w", .Tkl)?
+    assert w.len() == 1 && w[0] == 0x1A
+    let refused: bool = try { let _ = resolve_keys("bogus", .Tkl)?; false } catch { UnknownKey { .. } => true }
+    assert refused
+}
+
+test "key codes read and write as names" {
+    assert key_name(0x29) == "esc"
+    assert key_name(0x87) == "0x87"
+    assert parse_key("Escape") == .Some(0x29)
+    assert parse_key("`") == .Some(0x35)
+    assert parse_key("\\") == .Some(0x31)
+}
+
+test "tkl has no numpad" {
+    assert resolve_keys("numpad", .Tkl)?.len() == 0
+    assert resolve_keys("numpad", .Full)?.len() == 17
+    assert resolve_keys("letters", .Tkl)?.len() == 26
+}

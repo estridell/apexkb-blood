@@ -1,0 +1,48 @@
+namespace apexkb_blood
+
+/// The machine's services the program uses.
+priv bundle Host = { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Signals, std.sys.Process }
+
+priv fn print(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${text}\n") }
+
+/// Exit status: 0 done, 1 failed, 2 wrong command line, 3 no daemon.
+pub fn main() -> u8 needs { Host } {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        args.push(a)
+        i += 1
+    }
+    for a in args {
+        if a == "--help-verbose" {
+            let _ = try std.sys.Stdio.write_out(reference())
+            return 0
+        }
+    }
+    let p: Parsed = try { parse_args(args)? } catch {
+        Stop { text, code } => {
+            let _ = if code == 0 { try std.sys.Stdio.write_out(text) } else { try std.sys.Stdio.write_err_bytes(text) }
+            return code
+        }
+    }
+    try {
+        provide { std.os.Libc, Hid, Proc, std.tasks.PoolTasks, StderrLog(log_level()) } { run(p)? }
+        0
+    } catch {
+        Failed { why, code } => {
+            if p.has("json") { print(jobj([("error", jstr(why))]).encode()) } else { std.sys.Stdio.eprintln("error: ${why}") }
+            code
+        }
+    }
+}
+
+priv fn run(p: Parsed) needs { Host, std.os.Libc, Hid, Proc, std.tasks.Tasks, std.Log } fails { Failed } {
+    let socket: str = p.get("socket") ?? (std.sys.Env.var("APEXKB_SOCKET") ?? default_socket())
+    if p.command != "daemon" {
+        print(run_command(p, socket)?)
+        return
+    }
+    let tcp: Option<std.sys.SocketAddr> = if p.get("tcp") is .Some(a) { .Some(std.sys.SocketAddr.parse(a) ?? fail failed("invalid address ${a}")) } else { .None }
+    let options = ServeOptions { socket, tcp, config_dir: p.get("config-dir") ?? default_config_dir() }
+    try { serve(options)? } catch { ServeError { why } => fail failed(why) }
+}

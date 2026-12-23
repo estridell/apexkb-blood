@@ -1,0 +1,199 @@
+namespace apexkb_blood
+
+// Help pages, laid out like the Rust CLI's so that scripts and people see
+// no difference.
+
+priv const HELP_WIDTH: u64 = 100
+priv const LONG_INDENT: u64 = 10
+pub const SPACE: std.text.Char = std.text.Char(32)
+
+pub fn join_words(words: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(sep) }
+        out.push(words[i])
+    }
+    out
+}
+
+priv fn spaces(n: u64) -> str { " ".repeat(n) }
+
+/// Undo the line breaks in a help text, except around empty lines and
+/// lines that start with a space.
+priv fn unwrap_text(text: str) -> str {
+    let out: str = ""
+    let glue: bool = false
+    for line in text.split("\n") {
+        let plain: bool = line.len > 0 && !line.starts_with(" ")
+        if out.len > 0 { out.push(if glue && plain { " " } else { "\n" }) }
+        out.push(line)
+        glue = plain
+    }
+    out
+}
+
+/// Wrap to the page width, with every line after the first indented.
+priv fn wrap_help(text: str, indent: u64) -> str {
+    let out: str = ""
+    for line in text.split("\n") {
+        if out.len > 0 { out.push("\n${spaces(indent)}") }
+        let used: u64 = indent
+        let first: bool = true
+        for word in line.split(" ") {
+            if !first && used + 1 + word.len > HELP_WIDTH {
+                out.push("\n${spaces(indent)}")
+                used = indent
+            } else if !first {
+                out.push(" ")
+                used += 1
+            }
+            out.push(word)
+            used += word.len
+            first = false
+        }
+    }
+    out
+}
+
+/// A one-line summary: the text without its final period.
+priv fn summary(about: str) -> str {
+    let s: str = unwrap_text(about)
+    if s.ends_with(".") { s[0..s.len - 1].clone() } else { s }
+}
+
+pub fn Arg.value_name(a: Arg) -> str {
+    if a.value.len > 0 { return a.value.clone() }
+    let out: str = ""
+    for c in a.name.chars() {
+        let v: u32 = c
+        out.push_scalar(if v == '-' { '_' } else if v >= 'a' && v <= 'z' { v - 32 } else { v })
+    }
+    out
+}
+
+/// How errors and usage lines name an argument: `--color <COLOR>`, `<SLOT>`.
+pub fn Arg.shown(a: Arg) -> str {
+    if a.kind is .Flag { return "--${a.name}" }
+    let name: str = a.value_name()
+    if !a.positional { return "--${a.name} <${name}>" }
+    let value: str = if a.optional { "[${name}]" } else { "<${name}>" }
+    if a.many { "${value}..." } else { value }
+}
+
+/// What an argument may be, as help shows it: its default and its choices.
+priv fn Arg.notes(a: Arg) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.default.len > 0 { out.push("[default: ${a.default}]") }
+    if a.choices() is .Some(c) { out.push(c) }
+    out
+}
+
+pub fn Arg.choices(a: Arg) -> Option<str> {
+    let .OneOf { names } = a.kind else { return .None }
+    .Some("[possible values: ${names}]")
+}
+
+/// One line of a help list: what to type, and what it means.
+priv struct Entry { left: str, help: str, notes: Vec<str> }
+
+priv fn Arg.entry(a: Arg) -> Entry {
+    let left: str = if a.positional { a.shown() } else if a.short.len > 0 { "-${a.short}, ${a.shown()}" } else { "    ${a.shown()}" }
+    Entry { left, help: a.help.clone(), notes: a.notes() }
+}
+
+/// A titled list, with the meanings in a column, or below each entry on
+/// long pages.
+priv fn section(mut page: str, title: str, entries: Vec<Entry>, long: bool) {
+    if entries.is_empty() { return }
+    page.push("\n${title}:\n")
+    let column: u64 = 0
+    for e in entries { column = std.num.max(column, e.left.len) }
+    let first: bool = true
+    for e in entries {
+        if long {
+            if !first { page.push("\n") }
+            page.push("  ${e.left}\n${spaces(LONG_INDENT)}${wrap_help(e.help, LONG_INDENT)}")
+            if e.help.len > 0 && !e.notes.is_empty() { page.push("\n${spaces(LONG_INDENT)}\n${spaces(LONG_INDENT)}") }
+            page.push(join_words(e.notes, "\n${spaces(LONG_INDENT)}"))
+        } else {
+            let text: str = e.help.clone()
+            for n in e.notes {
+                if text.len > 0 { text.push(" ") }
+                text.push(n)
+            }
+            page.push("  ")
+            page.push_pad_end(e.left, column, SPACE)
+            page.push("  ${wrap_help(text, column + 4)}")
+        }
+        page.push("\n")
+        first = false
+    }
+}
+
+/// What to type after a command's name, with `options` standing for the
+/// options and only the arguments listed.
+pub fn Command.usage(c: Command, path: str, options: str) -> str {
+    let out: str = "Usage: ${path}"
+    if options.len > 0 { out.push(" ${options}") }
+    for a in c.args { if a.positional { out.push(" ${a.shown()}") } }
+    if !c.subs.is_empty() { out.push(if c.runs_alone { "\n       ${path} <COMMAND>" } else { " <COMMAND>" }) }
+    out
+}
+
+priv fn Command.has_long(c: Command) -> bool { c.long.len > 0 || c.examples.len > 0 }
+
+/// A command's help page. `path` is what to type for it. A command with
+/// nothing more to say has the same short page for `--help`.
+pub fn Command.help(c: Command, path: str, want_long: bool) -> str { c.page(path, want_long && c.has_long()) }
+
+priv fn Command.page(c: Command, path: str, long: bool) -> str {
+    let page: str = if long && c.long.len > 0 {
+        "${wrap_help(unwrap_text(c.about), 0)}\n\n${wrap_help(unwrap_text(c.long), 0)}"
+    } else {
+        wrap_help(summary(c.about), 0)
+    }
+    page.push("\n\n${c.usage(path, "[OPTIONS]")}\n")
+
+    if !c.subs.is_empty() {
+        let subs: Vec<Entry> = []
+        for s in c.subs {
+            let notes: Vec<str> = if s.alias.len > 0 { ["[alias: ${s.alias}]"] } else { [] }
+            subs.push(Entry { left: s.name.clone(), help: summary(s.about), notes })
+        }
+        subs.push(Entry { left: "help", help: "Print this message or the help of the given subcommand(s)", notes: [] })
+        section(mut page, "Commands", subs, false)
+    }
+    let positionals: Vec<Entry> = []
+    let options: Vec<Entry> = []
+    for a in c.args { if a.positional { positionals.push(a.entry()) } else { options.push(a.entry()) } }
+    let more: str = if !c.has_long() { "" } else if long { " (see a summary with '-h')" } else { " (see more with '--help')" }
+    options.push(Entry { left: "-h, --help", help: "Print help${more}", notes: [] })
+    options.push(Entry { left: "-V, --version", help: "Print version", notes: [] })
+    let globals: Vec<Entry> = []
+    for a in global_args() { globals.push(a.entry()) }
+    section(mut page, "Arguments", positionals, long)
+    section(mut page, "Options", options, long)
+    section(mut page, "Global options", globals, long)
+
+    let end: str = if long { c.examples.clone() } else { c.after.clone() }
+    if end.len > 0 { page.push("\n${end}\n") }
+    page
+}
+
+/// Full help of the top-level command and every subcommand.
+pub fn reference() -> str {
+    let root = cli()
+    let out: str = root.help("apexkb", true)
+    push_reference(mut out, root, "apexkb")
+    out
+}
+
+priv fn push_reference(mut out: str, c: Command, path: str) {
+    let bar: str = "=".repeat(78)
+    for s in c.subs {
+        let sub_path: str = "${path} ${s.name}"
+        out.push("\n\n${bar}\n${sub_path}\n${bar}\n\n")
+        out.push(s.page(sub_path, true))
+        push_reference(mut out, s, sub_path)
+    }
+}

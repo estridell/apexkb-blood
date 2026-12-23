@@ -1,0 +1,351 @@
+namespace apexkb_blood
+
+// The render thread: writes lighting and OLED frames to the keyboard.
+//
+// Every tick it computes the desired key colors and OLED frame from the
+// `State`, writes whatever changed, and reconnects if the keyboard was
+// unplugged. It ticks at about 30 fps while something animates. Otherwise
+// it sleeps until the next rewrite, expiry or reconnect is due, or until a
+// wake reports a state change.
+//
+// The input thread (input.blood) reads key presses for the reactive layer
+// and wakes the render thread when one arrives. API calls that need the
+// keyboard itself, such as onboard profile edits, borrow it between two
+// frames through `with_keyboard`.
+
+priv const NS_PER_MS: u64 = 1_000_000
+/// Shortest time between ticks, so about 30 fps while animating.
+priv const TICK: u64 = 33 * NS_PER_MS
+/// Longest sleep when nothing else is due.
+priv const IDLE_TICK: u64 = 2000 * NS_PER_MS
+priv const RECONNECT_EVERY: u64 = 2000 * NS_PER_MS
+/// Rewrite unchanged lighting this often, in case the keyboard's own UI
+/// (brightness keys, profile switching) took over in the meantime.
+priv const REFRESH_EVERY: u64 = 2000 * NS_PER_MS
+/// Rewrite an unchanged OLED frame this often. The firmware menu (hold the
+/// OLED menu button) ignores our frames while it is open and leaves its last
+/// frame behind when it closes, without reporting either event, so the next
+/// rewrite is what clears it.
+priv const OLED_REFRESH_EVERY: u64 = 250 * NS_PER_MS
+/// Shortest time between whole-board restores that hand keys which left an
+/// overlay back to onboard lighting. A ripple changes the overlay's keys
+/// every tick, and restoring that often makes the board flicker.
+priv const RESTORE_EVERY: u64 = 250 * NS_PER_MS
+
+/// What was last written to the keyboard. `.None` means unknown, which
+/// forces a write.
+pub struct Output {
+    lighting: Option<LightingFrame>,
+    oled: Option<Frame>,
+    written: Option<u64>,
+    oled_written: Option<u64>,
+    /// When the board was last restored to onboard lighting under an overlay.
+    restored: Option<u64>,
+    /// The overlay holds keys at black until the next restore is allowed.
+    restore_pending: bool,
+}
+
+pub fn Output.new() -> Output {
+    Output { lighting: .None, oled: .None, written: .None, oled_written: .None, restored: .None, restore_pending: false }
+}
+
+/// The connected keyboard, if any, and what it shows.
+pub linear struct Board { keyboard: Option<Keyboard>, out: Output }
+
+/// The turns of the newest settings on disk, so that a slow save never
+/// replaces a later one.
+pub struct Saved { lighting: u64, oled: u64 }
+
+/// Everything the daemon's threads share. `serve` owns it.
+pub struct Shared {
+    state: view std.sync.Mutex<State>,
+    board: view std.sync.Mutex<Board>,
+    /// Held while settings are written to disk.
+    saved: view std.sync.Mutex<Saved>,
+    store: view Store,
+    /// Wakes the render or input thread, so it picks up a change to the state
+    /// right away instead of at its next scheduled tick.
+    render: Bell,
+    input: view std.sync.Channel<u8>,
+}
+
+/// Wakes the render thread through an eventfd, which `serve` owns.
+///
+/// Not a channel: the task pool's monitor samples the machine's load after
+/// every wait on a channel or `Clock.sleep`, which costs more than drawing a
+/// frame. Not a socket either: with the sysctl `net.core.busy_poll` set, each
+/// `poll` of one spins before it sleeps.
+@derive(Copy)
+pub struct Bell { fd: i32 }
+
+/// End the current or next `Bell.wait`.
+pub fn Bell.ring(b: Bell) needs { std.os.Libc } { let _ = try std.os.Libc.write(b.fd, [1, 0, 0, 0, 0, 0, 0, 0]) }
+
+/// Wait up to `ns`, rounded up to a millisecond, for a ring.
+pub fn Bell.wait(b: Bell, ns: u64) needs { std.os.Libc } {
+    let set = std.os.poll_batch(b.fd, std.os.POLLIN)
+    let ready: i32 = try { std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), poll_ms(ns))? } catch { _ => 0 }
+    if ready == 0 { return }
+    let rings: [u8; 8] = [0; 8]
+    let _ = try std.os.Libc.read(b.fd, mut rings)
+}
+
+/// Sleep for `ns`, rounded up to a millisecond.
+priv fn pause(b: Bell, ns: u64) needs { std.os.Libc } {
+    if ns == 0 { return }
+    let none = std.os.poll_batch(b.fd, 0)
+    let _ = try std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), poll_ms(ns))
+}
+
+priv fn poll_ms(ns: u64) -> i32 { std.num.min((ns + NS_PER_MS - 1) / NS_PER_MS, 60_000u64).to_i32() }
+
+/// Wake the thread that waits on `ch`.
+pub fn nudge(ch: std.sync.Channel<u8>) { let _ = ch.try_send(1) }
+
+/// Tell both threads that the state changed.
+pub fn Shared.wake(s: Shared) needs { std.os.Libc } {
+    s.render.ring()
+    nudge(s.input)
+}
+
+pub fn Shared.is_stopping(s: Shared) -> bool { s.state.with({ mut st => st.stopping }) }
+
+/// Ask the render and input threads to end.
+pub fn Shared.stop(s: Shared) needs { std.os.Libc } {
+    s.state.with({ mut st => st.stopping = true })
+    s.wake()
+}
+
+/// Wait up to `ns` for a wake.
+pub fn wait_for_wake(ch: std.sync.Channel<u8>, ns: u64) { let _ = ch.recv_timeout(ns) }
+
+/// Run the render loop until the daemon stops, then hand the keyboard back
+/// to its onboard lighting.
+pub fn run_render(s: Shared) needs { std.os.Libc, Hid, std.sys.Fs, std.sys.Clock, std.Log } {
+    let epoch: u64 = std.sys.Clock.now()
+    let last_attempt: Option<u64> = .None
+    let sys = SysSampler.new()
+    // Whether the last tick showed sysinfo, so /proc is sampled outside the
+    // lock. Switching to sysinfo shows the previous sample for one tick.
+    let showing_sys: bool = false
+
+    while !s.is_stopping() {
+        let tick_start: u64 = std.sys.Clock.now()
+        if !s.board.with({ mut b => b.keyboard is .Some(_) }) && due_at(last_attempt, RECONNECT_EVERY) <= tick_start {
+            last_attempt = .Some(tick_start)
+            connect(s)
+        }
+        if showing_sys { sys.refresh(tick_start) }
+
+        // Compute the desired output under the lock, write without it.
+        let now: u64 = std.sys.Clock.now()
+        let plan = s.state.with({ mut st => plan_tick(mut st, sys, epoch, now) })
+        showing_sys = plan.showing_sys
+        write_board(s, plan.lighting, plan.oled)
+
+        // Sleep until the next thing is due, or an API call changes the
+        // state. Either way, keep at least one TICK between renders.
+        let min_next: u64 = tick_start + TICK
+        let due: u64 = if plan.animated { min_next } else {
+            s.board.with({ mut b => next_due(tick_start, plan.expiry, b.keyboard is .Some(_), b.out, last_attempt) })
+        }
+        s.render.wait(ns_since(std.sys.Clock.now(), std.num.max(due, min_next)))
+        if !s.is_stopping() { pause(s.render, ns_since(std.sys.Clock.now(), min_next)) }
+    }
+
+    let kept = s.board.with({ mut b => std.mem.replace(mut b.keyboard, .None) })
+    if move kept is .Some(kb) {
+        let _ = try kb.onboard_lighting()
+        if s.board.with({ mut b => b.out.oled is .Some(_) }) { let _ = try kb.draw_oled(Frame.new()) }
+        kb.close()
+        std.Log.info("keyboard returned to onboard lighting")
+    }
+}
+
+/// `at` plus `after`, or 0 when it never happened.
+priv fn due_at(at: Option<u64>, after: u64) -> u64 { if at is .Some(t) { t + after } else { 0 } }
+
+/// Look for a keyboard and publish what was found.
+priv fn connect(s: Shared) needs { std.os.Libc, Hid, std.sys.Fs, std.Log } {
+    try {
+        let info = s.board.with_try(|mut b: Board| -> DeviceInfo { open_board(mut b)? })
+        std.Log.info("keyboard connected: ${info.model.name} at ${info.path}")
+        s.state.with({ mut st =>
+            st.device = .Some(info.clone())
+            st.last_error = .None
+        })
+        nudge(s.input)
+    } catch { e => {
+        let why: str = e.message()
+        if s.state.with({ mut st => st.last_error != .Some(why.clone()) }) { std.Log.warn(why) }
+        s.lost(why)
+    } }
+}
+
+priv fn open_board(mut b: Board) -> DeviceInfo needs { std.os.Libc, Hid, std.sys.Fs } fails { KeyboardError } {
+    let kb = Keyboard.open()?
+    let info = kb.info.clone()
+    b.out = Output.new()
+    let gone = std.mem.replace(mut b.keyboard, .Some(move kb))
+    if move gone is .Some(old) { old.close() }
+    info
+}
+
+/// Publish that no keyboard is connected, and why.
+priv fn Shared.lost(s: Shared, why: str) {
+    s.state.with({ mut st =>
+        st.device = .None
+        st.last_error = .Some(why.clone())
+    })
+}
+
+/// What one tick wants on the keyboard, and when it changes by itself.
+priv struct Plan { lighting: LightingFrame, oled: Option<Frame>, animated: bool, expiry: Option<u64>, showing_sys: bool }
+
+priv fn plan_tick(mut st: State, sys: SysSampler, epoch: u64, now: u64) -> Plan needs { std.sys.Clock } {
+    st.expire(now)
+    let t_ms: u64 = ns_since(epoch, now) / NS_PER_MS
+    let form = st.form()
+    let lighting = render_lighting(st.settings.lighting, st.presses.view_of(), st.flashes.view_of(), form, t_ms, now)
+    // The API's copy leaves out the reactive layer, so it never reveals what
+    // is being typed.
+    st.frame_lighting = if st.presses.len() == 0 { lighting.clone() } else {
+        render_lighting(st.settings.lighting, [], st.flashes.view_of(), form, t_ms, now)
+    }
+    let oled_ms: u64 = ns_since(st.oled_since ?? epoch, now) / NS_PER_MS
+    let oled = render_oled(st.settings.oled, st.notification, sys, oled_ms)
+    st.frame_oled = oled.clone()
+    Plan {
+        lighting: move lighting,
+        oled: move oled,
+        animated: st.animated(),
+        expiry: st.next_expiry(),
+        showing_sys: st.notification is .None && st.settings.oled is .Sysinfo,
+    }
+}
+
+/// Write a frame if a keyboard is connected, and let go of one that fails.
+priv fn write_board(s: Shared, lighting: LightingFrame, oled: Option<Frame>) needs { std.os.Libc, Hid, std.sys.Clock, std.Log } {
+    let failed: Option<str> = s.board.with({ mut b => write_frame(mut b, lighting, oled) })
+    if failed is .Some(why) {
+        std.Log.warn("lost keyboard: ${why}")
+        s.lost(why)
+        nudge(s.input)
+    }
+}
+
+/// The error if writing failed, after closing the keyboard.
+priv fn write_frame(mut b: Board, lighting: LightingFrame, oled: Option<Frame>) -> Option<str> needs { std.os.Libc, Hid, std.sys.Clock } {
+    let failed: Option<str> = .None
+    if b.keyboard is .Some(kb) {
+        let shown: Option<Frame> = if kb.info.model.oled { oled.clone() } else { .None }
+        failed = try { write_output(kb, mut b.out, lighting.clone(), shown)?; .None } catch { e => .Some(e.message()) }
+    }
+    if failed is .Some(_) {
+        let gone = std.mem.replace(mut b.keyboard, .None)
+        if move gone is .Some(kb) { kb.close() }
+    }
+    failed
+}
+
+/// When the loop next has work to do, unless an API call comes first.
+priv fn next_due(tick_start: u64, expiry: Option<u64>, connected: bool, out: Output, last_attempt: Option<u64>) -> u64 {
+    let due: u64 = tick_start + IDLE_TICK
+    if expiry is .Some(t) { due = std.num.min(due, t) }
+    if !connected { return std.num.min(due, due_at(last_attempt, RECONNECT_EVERY)) }
+    if out.oled is .Some(_) { due = std.num.min(due, due_at(out.oled_written, OLED_REFRESH_EVERY)) }
+    if out.lighting is .Some(l) && l.mode != .Onboard { due = std.num.min(due, due_at(out.written, REFRESH_EVERY)) }
+    if out.restore_pending { due = std.num.min(due, due_at(out.restored, RESTORE_EVERY)) }
+    due
+}
+
+/// Whether an overlay needs the whole board restored to onboard lighting
+/// first.
+@derive(Copy, Eq, Show)
+priv enum Restore {
+    No,
+    Now,
+    /// Keys left the overlay but a restore ran too recently; they were added
+    /// back at black.
+    Later,
+}
+
+/// A key can only be handed back to onboard lighting by restoring the whole
+/// board, which is needed whenever a key set earlier is no longer part of
+/// the overlay. Unless `can_restore`, such keys are held at black in
+/// `colors` instead, until a later tick may restore.
+priv fn plan_overlay(prev: Option<LightingFrame>, mut colors: Vec<KeyColor>, can_restore: bool) -> Restore {
+    let .Some(p) = prev else { return .Now }
+    if p.mode == .Full { return .Now }
+    let kept: KeySet = KeySet.new()
+    for c in colors { kept.insert(c.key) }
+    let dropped: Vec<u8> = []
+    for c in p.colors { if !kept.contains(c.key) { dropped.push(c.key) } }
+    if dropped.len() == 0 { return .No }
+    if can_restore { return .Now }
+    for key in dropped { colors.push(KeyColor { key, color: BLACK }) }
+    .Later
+}
+
+/// Bring the keyboard from `out` to the wanted frames.
+priv fn write_output(kb: Keyboard, mut out: Output, move lighting: LightingFrame, oled: Option<Frame>) needs { std.os.Libc, Hid, std.sys.Clock } fails { KeyboardError } {
+    let now: u64 = std.sys.Clock.now()
+    let refresh: bool = due_at(out.written, REFRESH_EVERY) <= now
+    let prev = std.mem.replace(mut out.lighting, .None)
+    let restore: Restore = .No
+    if lighting.mode == .Overlay {
+        restore = plan_overlay(prev, mut lighting.colors, due_at(out.restored, RESTORE_EVERY) <= now)
+    }
+    out.restore_pending = restore == .Later
+    let changed: bool = prev != .Some(lighting.clone())
+    if lighting.mode == .Onboard {
+        if changed { kb.onboard_lighting()? }
+    } else if changed || refresh {
+        if restore == .Now {
+            kb.onboard_lighting()?
+            out.restored = .Some(std.sys.Clock.now())
+        }
+        kb.set_colors(lighting.colors.view_of())?
+    }
+    out.lighting = .Some(move lighting)
+
+    if oled is .Some(f) {
+        if due_at(out.oled_written, OLED_REFRESH_EVERY) <= now || out.oled != oled {
+            kb.draw_oled(f)?
+            out.oled = .Some(f.clone())
+            out.oled_written = .Some(std.sys.Clock.now())
+        }
+    } else if out.oled is .Some(_) {
+        // Clear whatever we drew last so it does not linger after a
+        // notification expires or the screen is released.
+        out.oled = .None
+        kb.draw_oled(Frame.new())?
+    }
+    if refresh { out.written = .Some(std.sys.Clock.now()) }
+}
+
+test "overlay restores are throttled" {
+    let red = rgb(255, 0, 0)
+    let a = KeyColor { key: 4, color: red }
+    let b = KeyColor { key: 5, color: red }
+    let prev: Option<LightingFrame> = .Some(LightingFrame { mode: .Overlay, colors: [a, b] })
+
+    // Same keys: nothing to hand back.
+    let both: Vec<KeyColor> = [a, b]
+    assert plan_overlay(prev, mut both, false) == .No
+
+    // `b` left the overlay and a restore is allowed.
+    let one: Vec<KeyColor> = [a]
+    assert plan_overlay(prev, mut one, true) == .Now
+    assert one == [a]
+
+    // Not yet allowed: `b` is held at black.
+    assert plan_overlay(prev, mut one, false) == .Later
+    assert one == [a, KeyColor { key: 5, color: BLACK }]
+
+    // Coming from onboard or from software lighting.
+    let fresh: Vec<KeyColor> = [a]
+    assert plan_overlay(.Some(LightingFrame.onboard()), mut fresh, false) == .No
+    assert plan_overlay(.Some(LightingFrame { mode: .Full, colors: [a, b] }), mut fresh, false) == .Now
+    assert plan_overlay(.None, mut fresh, false) == .Now
+}

@@ -1,0 +1,100 @@
+namespace apexkb_blood
+
+// A small HTTP/1.1 client for the daemon's Unix socket.
+
+/// Longest wait for the daemon's reply.
+priv const REPLY_TIMEOUT: u64 = 30_000_000_000
+
+/// Why a command failed, and the exit status that says so.
+pub struct Failed { why: str, code: u8 }
+
+pub fn failed(why: str) -> Failed { Failed { why: why.clone(), code: 1 } }
+
+/// What a request carries.
+pub enum Payload {
+    Empty,
+    Json { value: std.json.Value },
+    Bytes { bytes: Vec<u8> },
+}
+
+pub bundle ClientIo = { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+pub fn urlencode(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        let safe: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("%")
+            for digit in [b >> 4, b & 15] { out.push("0123456789ABCDEF"[digit.to_u64()..digit.to_u64() + 1]) }
+        }
+    }
+    out
+}
+
+priv fn copied(bytes: [u8]) -> Vec<u8> { bytes.to_vec() }
+
+/// Send one request to the daemon and return its JSON reply.
+pub fn request(socket: str, method: str, path: str, body: Payload) -> std.json.Value needs { ClientIo } fails { Failed } {
+    let fd = try { std.sys.Unix.connect(socket)? } catch {
+        std.sys.IoError { kind, .. } => fail Failed {
+            why: "cannot reach the apexkb daemon at ${socket} (${kind}). Start it with `apexkb daemon`, or `systemctl --user enable --now apexkb`.",
+            code: 3,
+        }
+    }
+    let poller = std.sys.Poll.open() ?? {
+        std.sys.Net.close_quiet(move fd)
+        fail failed("cannot wait for the daemon's reply")
+    }
+    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let c = Peer { fd: move fd, poller: move poller, deadline: std.sys.Clock.now() + REPLY_TIMEOUT }
+    defer Peer.hang_up(move c)
+    let head: str = "${method} ${path} HTTP/1.1\r\nHost: apexkb\r\nConnection: close\r\n"
+    let content: Vec<u8> = match body {
+        .Empty => [],
+        .Json { value } => copied(value.encode()),
+        .Bytes { bytes } => bytes.clone(),
+    }
+    let kind: str = match body { .Empty => "", .Json { .. } => "application/json", .Bytes { .. } => "application/octet-stream" }
+    if kind.len > 0 { head.push("Content-Type: ${kind}\r\nContent-Length: ${content.len()}\r\n") }
+    head.push("\r\n")
+    // The daemon may refuse a request before it has read all of it, so a
+    // failed send still looks for the reply.
+    let _ = try {
+        std.sys.Net.send(c.fd, head)?
+        std.sys.Net.send(c.fd, content)?
+    }
+    let raw = std.bytes.Bytes.new()
+    loop { c.fill(mut raw) ?? break }
+    read_reply(raw.view_of())?
+}
+
+/// The JSON in a reply, or the failure it reports.
+priv fn read_reply(raw: [u8]) -> std.json.Value fails { Failed } {
+    if raw.len == 0 { fail failed("the daemon did not reply") }
+    let end: u64 = head_end(raw, 0) ?? fail failed("malformed response")
+    let head: str = std.text.from_utf8_lossy(raw[0..end])
+    if head.len < 12 { fail failed("malformed status line") }
+    let status: u64 = std.num.parse_u64(head[9..12]) ?? fail failed("malformed status line")
+    let body: str = std.text.from_utf8_lossy(raw[end + 4..raw.len])
+    // Errors produced outside the API's handlers may be plain text.
+    let value: std.json.Value = if body.len == 0 { .Null } else { std.json.Value.parse(body) ?? jobj([("error", jstr(body.trim()))]) }
+    if status < 200 || status >= 300 { fail failed("${text_at(value, "error", "request failed")} (HTTP ${status})") }
+    value
+}
+
+priv fn reply_error(raw: str) -> str { try { let _ = read_reply(raw)?; "" } catch { Failed { why, .. } => why } }
+
+test "replies" {
+    assert read_reply("HTTP/1.1 200 OK\r\na: b\r\n\r\n{\"x\":1}")?.encode() == "{\"x\":1}"
+    assert read_reply("HTTP/1.1 200 OK\r\n\r\n")? is .Null
+    assert reply_error("HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":\"no\"}") == "no (HTTP 400)"
+    assert reply_error("HTTP/1.1 500 Oops\r\n\r\nplain ") == "plain (HTTP 500)"
+    assert reply_error("") == "the daemon did not reply" && reply_error("HTTP/1.1\r\n\r\n") == "malformed status line"
+}
+
+test "url encoding" {
+    assert urlencode("a b/é.png") == "a%20b%2F%C3%A9.png"
+}

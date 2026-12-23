@@ -1,0 +1,27 @@
+namespace apexkb_blood
+
+pub const STEELSERIES_VID: u16 = 0x1038
+
+/// A keyboard model apexkb knows how to drive.
+pub struct Model {
+    pid: u16,
+    name: str,
+    form: FormFactor,
+    oled: bool,
+    /// Confirmed working on real hardware. Untested models share the same
+    /// (gen 1) protocol and are expected to work.
+    tested: bool,
+}
+
+priv const MODELS: [Model; 5] = [
+    Model { pid: 0x1618, name: "Apex 7 TKL", form: .Tkl, oled: true, tested: true },
+    Model { pid: 0x1612, name: "Apex 7", form: .Full, oled: true, tested: false },
+    Model { pid: 0x1610, name: "Apex Pro", form: .Full, oled: true, tested: false },
+    Model { pid: 0x1614, name: "Apex Pro TKL", form: .Tkl, oled: true, tested: false },
+    Model { pid: 0x161C, name: "Apex 5", form: .Full, oled: true, tested: false },
+]
+
+pub fn model_by_pid(pid: u16) -> Option<Model> {
+    for m in MODELS { if m.pid == pid { return .Some(m.clone()) } }
+    .None
+}

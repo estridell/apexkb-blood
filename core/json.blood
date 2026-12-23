@@ -1,0 +1,207 @@
+namespace apexkb_blood
+
+// Building and reading JSON values. Objects keep the order they are built in, which is the order
+// saved files use; `json_sorted` puts keys in the order the API answers with.
+
+/// JSON that does not have the shape it should, and why.
+pub struct BadJson { why: str }
+
+pub fn jstr(s: str) -> std.json.Value { .Str(s.clone()) }
+pub fn jbool(b: bool) -> std.json.Value { .Bool(b) }
+pub fn jint(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn jnull() -> std.json.Value { .Null }
+
+/// A number that always reads as a float (`18.0`, never `18`).
+pub fn jfloat(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) { return .Null }
+    let text: str = ""
+    text.push_f64_shortest(x)
+    .Number(std.json.Number { text })
+}
+
+/// The shortest text that reads back as the same `f32`.
+pub fn jfloat32(x: f32) -> std.json.Value {
+    if !std.f32.is_finite(x) { return .Null }
+    let text: str = ""
+    text.push_f32_shortest(x)
+    .Number(std.json.Number { text })
+}
+
+pub fn jopt(s: Option<str>) -> std.json.Value { if s is .Some(t) { jstr(t) } else { .Null } }
+
+pub fn jobj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for p in pairs { o.push(p.0, p.1) }
+    o.finish()
+}
+
+pub fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in move items { out.push(i) }
+    .List { items: move out }
+}
+
+/// `v` with the keys of every object sorted by name.
+pub fn json_sorted(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() {
+                order.push(i)
+                let at: u64 = i
+                while at > 0 && std.text.cmp(keys.get(i), keys.get(order[at - 1])) is .Less {
+                    order[at] = order[at - 1]
+                    at -= 1
+                }
+                order[at] = i
+            }
+            let o = std.json.object()
+            for i in order { o.push(keys.get(i), json_sorted(values.get(i))) }
+            o.finish()
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(json_sorted(items.get(i))) }
+            jlist(move out)
+        }
+        _ => v.clone(),
+    }
+}
+
+/// `v` indented by two spaces a level.
+pub fn json_pretty(v: std.json.Value) -> str { std.json.format_pretty(v.encode()) ?? "" }
+
+/// What `v` is, for an error message.
+priv fn kind_of(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => "boolean `${value}`",
+        .Number { value } => {
+            let int: bool = !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E")
+            if int { "integer `${value.text}`" } else { "floating point `${value.text}`" }
+        }
+        .Str { value } => "string ${quoted(value)}",
+        .List { .. } => "sequence",
+        .Object { .. } => "map",
+    }
+}
+
+pub fn wrong_type(v: std.json.Value, want: str) -> BadJson { BadJson { why: "invalid type: ${kind_of(v)}, expected ${want}" } }
+
+pub fn unknown_variant(got: str, known: str) -> BadJson { BadJson { why: "unknown variant `${got}`, expected one of ${known}" } }
+
+/// The member `key` of object `v`; the last one if it repeats.
+pub fn need(v: std.json.Value, key: str) -> view std.json.Value fails { BadJson } {
+    let .Some(got) = v.get_view(key) else { fail BadJson { why: "missing field `${key}`" } }
+    got
+}
+
+pub fn need_object(v: std.json.Value, what: str) fails { BadJson } {
+    if !v.is_object() { fail wrong_type(v, what) }
+}
+
+pub fn text_of(v: std.json.Value) -> str fails { BadJson } {
+    let .Some(s) = v.as_str() else { fail wrong_type(v, "a string") }
+    s
+}
+
+pub fn bool_of(v: std.json.Value) -> bool fails { BadJson } {
+    let .Some(b) = v.as_bool() else { fail wrong_type(v, "a boolean") }
+    b
+}
+
+/// A whole number from 0 to `max`; `name` is the type to blame.
+pub fn uint_of(v: std.json.Value, max: u64, name: str) -> u64 fails { BadJson } {
+    if !v.is_number() { fail wrong_type(v, name) }
+    let whole: bool = v.as_u64() is .Some(_) || v.as_i64() is .Some(_)
+    if !whole { fail wrong_type(v, name) }
+    let n: u64 = v.as_u64() ?? max
+    if v.as_u64() is .None || n > max { fail BadJson { why: "invalid value: ${kind_of(v)}, expected ${name}" } }
+    n
+}
+
+pub fn f32_of(v: std.json.Value) -> f32 fails { BadJson } {
+    let .Some(x) = v.as_f64() else { fail wrong_type(v, "f32") }
+    x.to_f32()
+}
+
+pub fn color_of(v: std.json.Value) -> Rgb fails { BadJson } {
+    let s: str = text_of(v)?
+    try { Rgb.parse(s)? } catch { e => fail BadJson { why: e.message() } }
+}
+
+/// `e` with the name of the field it is about.
+pub fn in_field(key: str, e: BadJson) -> BadJson { BadJson { why: "${key}: ${e.why}" } }
+
+/// The member `key` as text, a color, and so on.
+pub fn text_in(v: std.json.Value, key: str) -> str fails { BadJson } {
+    let got = need(v, key)?
+    try { text_of(got)? } catch { e => fail in_field(key, e) }
+}
+pub fn color_in(v: std.json.Value, key: str) -> Rgb fails { BadJson } {
+    let got = need(v, key)?
+    try { color_of(got)? } catch { e => fail in_field(key, e) }
+}
+pub fn uint_in(v: std.json.Value, key: str, max: u64, name: str) -> u64 fails { BadJson } {
+    let got = need(v, key)?
+    try { uint_of(got, max, name)? } catch { e => fail in_field(key, e) }
+}
+pub fn u8_in(v: std.json.Value, key: str) -> u8 fails { BadJson } { uint_in(v, key, 0xFF, "u8")?.to_u8() }
+pub fn u32_in(v: std.json.Value, key: str) -> u32 fails { BadJson } { uint_in(v, key, 0xFFFF_FFFF, "u32")?.to_u32() }
+
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+/// Like the above, with a value for when `key` is missing.
+pub fn text_or(v: std.json.Value, key: str, other: str) -> str fails { BadJson } {
+    if has(v, key) { text_in(v, key)? } else { other.clone() }
+}
+pub fn color_or(v: std.json.Value, key: str, other: Rgb) -> Rgb fails { BadJson } {
+    if has(v, key) { color_in(v, key)? } else { other }
+}
+pub fn u8_or(v: std.json.Value, key: str, other: u8) -> u8 fails { BadJson } {
+    if has(v, key) { u8_in(v, key)? } else { other }
+}
+pub fn u32_or(v: std.json.Value, key: str, other: u32) -> u32 fails { BadJson } {
+    if has(v, key) { u32_in(v, key)? } else { other }
+}
+pub fn u64_or(v: std.json.Value, key: str, other: u64) -> u64 fails { BadJson } {
+    if has(v, key) { uint_in(v, key, 0xFFFF_FFFF_FFFF_FFFF, "u64")? } else { other }
+}
+pub fn f32_or(v: std.json.Value, key: str, other: f32) -> f32 fails { BadJson } {
+    let .Some(got) = v.get_view(key) else { return other }
+    try { f32_of(got)? } catch { e => fail in_field(key, e) }
+}
+pub fn bool_or(v: std.json.Value, key: str, other: bool) -> bool fails { BadJson } {
+    let .Some(got) = v.get_view(key) else { return other }
+    try { bool_of(got)? } catch { e => fail in_field(key, e) }
+}
+
+/// For printing: the text at `key`, or `other` when there is none.
+pub fn text_at(v: std.json.Value, key: str, other: str) -> str {
+    if v.get_view(key) is .Some(got) { got.as_str() ?? other.clone() } else { other.clone() }
+}
+
+/// For printing: the member `key`, or null.
+pub fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(got) { got.to_owned() } else { .Null }
+}
+
+test "json floats keep their point" {
+    assert jfloat(18.0).encode() == "18.0"
+    assert jfloat(0.1f32.to_f64()).encode() == "0.10000000149011612"
+    assert jfloat32(0.1).encode() == "0.1"
+    assert jfloat32(20.0).encode() == "20.0"
+}
+
+test "json sorting goes all the way down" {
+    let v = std.json.Value.parse("{\"b\":[{\"z\":1,\"a\":2}],\"a\":null,\"B\":0}")?
+    assert json_sorted(v).encode() == "{\"B\":0,\"a\":null,\"b\":[{\"a\":2,\"z\":1}]}"
+}
+
+test "json type errors say what they got" {
+    let v = std.json.Value.parse("{\"n\":300,\"s\":\"x\",\"f\":1.5}")?
+    assert (try { uint_of(need(v, "n")?, 255, "u8")?; "" } catch { BadJson { why } => why }) == "invalid value: integer `300`, expected u8"
+    assert (try { u32_or(v, "s", 0)?; "" } catch { BadJson { why } => why }) == "s: invalid type: string \"x\", expected u32"
+    assert (try { u32_or(v, "f", 0)?; "" } catch { BadJson { why } => why }) == "f: invalid type: floating point `1.5`, expected u32"
+    assert (try { text_in(v, "q")?; "" } catch { BadJson { why } => why }) == "missing field `q`"
+}

@@ -1,0 +1,440 @@
+namespace apexkb_blood
+
+// The JSON API. Every change is saved so the daemon comes back in the same
+// state after a restart.
+
+/// The host services the daemon's threads use.
+pub bundle DaemonIo = { std.os.Libc, Hid, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.Log }
+
+priv fn store_failed(e: StoreError) -> ApiError {
+    let status: u64 = match e { .BadName => 400, .NoProfile { .. } => 404, _ => 500 }
+    ApiError { status, why: e.message() }
+}
+
+priv const JSON_SHAPE: str = "Failed to deserialize the JSON body into the target type: "
+
+/// The body as JSON. Requires the JSON content type, which a web page
+/// cannot send here without the browser asking first.
+pub fn Request.json(r: Request) -> std.json.Value fails { ApiError } {
+    let kind: str = lower_ascii(r.content_type)
+    let end: u64 = kind.find(";") ?? kind.len
+    let essence: str = kind[0..end].trim().clone()
+    if essence != "application/json" && !(essence.starts_with("application/") && essence.ends_with("+json")) {
+        fail ApiError { status: 415, why: "Expected request with `Content-Type: application/json`" }
+    }
+    parse_body(r.body.view_of())?
+}
+
+priv fn parse_body(body: [u8]) -> std.json.Value fails { ApiError } {
+    try { std.json.Value.parse_bytes(body)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_request("Failed to parse the request body as JSON: expected ${expected} at byte ${at}")
+    }
+}
+
+/// The value of a query parameter.
+pub fn Request.param(r: Request, key: str) -> Option<str> fails { ApiError } {
+    if r.query.len == 0 { return .None }
+    try { .Some(std.url.query_param(r.query, key)?) } catch {
+        NotFound {} => .None,
+        std.Malformed { .. } => fail bad_request("malformed query string"),
+    }
+}
+
+/// A `true` or `false` query parameter.
+pub fn Request.flag(r: Request, key: str, other: bool) -> bool fails { ApiError } {
+    let .Some(text) = r.param(key)? else { return other }
+    if text != "true" && text != "false" { fail bad_request("${key} must be true or false") }
+    text == "true"
+}
+
+/// How to turn an uploaded image into frames, from the query.
+pub fn Request.image_options(r: Request) -> ImageOptions fails { ApiError } {
+    let o = ImageOptions { fit: .Contain }
+    if r.param("fit")? is .Some(name) {
+        o.fit = Fit.parse(name) ?? fail bad_request("unknown fit `${name}`, expected contain, cover or stretch")
+    }
+    o.dither = r.flag("dither", o.dither)?
+    if r.param("threshold")? is .Some(n) { o.threshold = std.num.parse_u8(n) ?? fail bad_request("threshold must be 0-255") }
+    o.invert = r.flag("invert", o.invert)?
+    o
+}
+
+/// The uploaded image as OLED frames.
+pub fn Request.image(r: Request) -> Vec<AnimFrame> fails { ApiError } {
+    if r.body.len() == 0 { fail bad_request("send the image file as the request body") }
+    let options = r.image_options()?
+    try { image_frames(r.body.view_of(), options)? } catch { BadImage { why } => fail bad_request(why) }
+}
+
+pub fn resolve_or_fail(selector: str, form: FormFactor) -> Vec<u8> fails { ApiError } {
+    let codes = try { resolve_keys(selector, form)? } catch { e => fail bad_request(e.message()) }
+    if codes.len() == 0 { fail bad_request("${quoted(selector)} matches no keys on this keyboard") }
+    codes
+}
+
+/// Endpoints without a name or number in their path, for telling a wrong
+/// method from a wrong path.
+priv const PLAIN_PATHS: str = "/v1/status /v1/keys /v1/schema /v1/lighting /v1/lighting/effect /v1/lighting/reactive /v1/lighting/fill /v1/lighting/keys /v1/lighting/keys/clear /v1/lighting/brightness /v1/lighting/flash /v1/lighting/frame /v1/oled /v1/oled/preview /v1/oled/text /v1/oled/image /v1/oled/clock /v1/oled/sysinfo /v1/oled/blank /v1/oled/release /v1/oled/notify /v1/profiles /v1/onboard/slots"
+
+/// The reply to one request.
+pub fn handle(s: Shared, r: Request) -> std.json.Value needs { DaemonIo } fails { ApiError } {
+    match "${r.method} ${r.path}" {
+        "GET /v1/status" => status(s),
+        "GET /v1/keys" => list_keys(s, r)?,
+        "GET /v1/schema" => std.json.Value.parse(API_SCHEMA) ?? .Null,
+        "GET /v1/lighting" => s.state.with({ mut st => st.settings.lighting.to_json() }),
+        "PUT /v1/lighting" => {
+            let l = decode_lighting(r.json()?)?
+            s.change_lighting(.Replace { lighting: l })?
+        }
+        "POST /v1/lighting/effect" => {
+            let v = r.json()?
+            let effect = try { Effect.from_json(v)? } catch { e => fail bad_shape(e) }
+            s.change_lighting(.Effect { effect })?
+        }
+        "POST /v1/lighting/reactive" => set_reactive(s, r)?,
+        "POST /v1/lighting/fill" => {
+            let color = body_color(r.json()?)?
+            s.change_lighting(.Fill { color })?
+        }
+        "POST /v1/lighting/keys" => set_keys(s, r)?,
+        "POST /v1/lighting/keys/clear" => clear_keys(s, r)?,
+        "PUT /v1/lighting/brightness" => set_brightness(s, r)?,
+        "POST /v1/lighting/flash" => flash_keys(s, r)?,
+        "GET /v1/lighting/frame" => lighting_frame(s),
+        "GET /v1/oled" => s.state.with({ mut st => jobj([("mode", st.settings.oled.summary()), ("notification", st.notice())]) }),
+        "PUT /v1/oled" => put_oled(s, r)?,
+        "GET /v1/oled/preview" => s.state.with({ mut st => jobj([("ascii", if st.frame_oled is .Some(f) { jstr(f.to_ascii()) } else { .Null })]) }),
+        "POST /v1/oled/text" => oled_text(s, r)?,
+        "POST /v1/oled/image" => {
+            let frames = r.image()?
+            s.change_oled(.Image { name: r.param("name")? ?? "image", frames: move frames })?
+        }
+        "POST /v1/oled/clock" => oled_clock(s, r)?,
+        "POST /v1/oled/sysinfo" => s.change_oled(.Sysinfo)?,
+        "POST /v1/oled/blank" => s.change_oled(.Blank)?,
+        "POST /v1/oled/release" => s.change_oled(.Release)?,
+        "POST /v1/oled/notify" => notify(s, r)?,
+        "GET /v1/profiles" => jobj([("profiles", jtexts(try { s.store.list_profiles()? } catch { e => fail store_failed(e) }))]),
+        "GET /v1/onboard/slots" => handle_slot_list(s)?,
+        _ => {
+            if r.path.starts_with("/v1/profiles/") { return handle_profile(s, r)? }
+            if r.path.starts_with("/v1/onboard/") && r.path != "/v1/onboard/slots" { return handle_onboard(s, r)? }
+            for p in PLAIN_PATHS.split(" ") { if p == r.path { fail wrong_method(r) } }
+            fail no_endpoint()
+        }
+    }
+}
+
+pub fn no_endpoint() -> ApiError { ApiError { status: 404, why: "no such endpoint; see GET /v1/schema" } }
+pub fn wrong_method(r: Request) -> ApiError { ApiError { status: 405, why: "${r.path} does not take ${r.method}; see GET /v1/schema" } }
+
+/// The parts of `path` after `prefix`, decoded.
+pub fn path_parts(path: str, prefix: str) -> Vec<str> fails { ApiError } {
+    let out: Vec<str> = []
+    let rest: str = path[prefix.len..path.len].clone()
+    for part in rest.split("/") {
+        let text: str = ""
+        std.url.decode_segment(part, mut text) ?? fail bad_request("malformed path")
+        out.push(text)
+    }
+    out
+}
+
+priv fn jtexts(list: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for t in list { out.push(jstr(t)) }
+    jlist(move out)
+}
+
+/// The text of the active notification, or null.
+priv fn State.notice(s: State) -> std.json.Value { if s.notification is .Some(n) { jstr(n.text) } else { .Null } }
+
+pub fn DeviceInfo.to_json(d: DeviceInfo) -> std.json.Value {
+    jobj([
+        ("model", jstr(d.model.name)),
+        ("pid", jstr(std.text.fmt_hex_u64(d.model.pid.to_u64(), 4))),
+        ("form_factor", jstr(d.model.form.name())),
+        ("oled", jbool(d.model.oled)),
+        ("tested", jbool(d.model.tested)),
+        ("firmware", jopt(d.firmware)),
+        ("serial", jopt(d.serial)),
+        ("hidraw", jstr(d.path)),
+    ])
+}
+
+priv fn status(s: Shared) -> std.json.Value needs { std.sys.Fs } {
+    let profiles = jtexts(s.store.list_profiles() ?? [])
+    s.state.with({ mut st => jobj([
+        ("version", jstr(VERSION)),
+        ("connected", jbool(st.device is .Some(_))),
+        ("device", if st.device is .Some(d) { d.to_json() } else { .Null }),
+        ("error", jopt(st.last_error)),
+        ("lighting", st.settings.lighting.to_json()),
+        ("oled", st.settings.oled.summary()),
+        ("notification", st.notice()),
+        ("active_flashes", jint(st.flashes.len())),
+        ("profiles", profiles.clone()),
+    ]) })
+}
+
+priv fn Shared.form(s: Shared) -> FormFactor { s.state.with({ mut st => st.form() }) }
+
+priv fn list_keys(s: Shared, r: Request) -> std.json.Value fails { ApiError } {
+    let form = s.form()
+    if r.param("form")? is .Some(name) { form = FormFactor.parse(name) ?? fail bad_request("unknown form `${name}`, expected full or tkl") }
+    let keys: Vec<std.json.Value> = []
+    for k in KEYS {
+        if !form.has(k) { continue }
+        let pairs: Vec<(str, std.json.Value)> = [
+            ("name", jstr(k.name)), ("code", jint(k.code.to_u64())), ("section", jstr(k.section.name())),
+            ("x", jfloat32(k.x)), ("y", jfloat32(k.y)), ("w", jfloat32(k.w)),
+        ]
+        if k.aliases.len > 0 {
+            let names: Vec<str> = []
+            for a in k.aliases.split(" ") { names.push(a.clone()) }
+            pairs.push(("aliases", jtexts(names)))
+        }
+        keys.push(jobj(move pairs))
+    }
+    let groups: Vec<std.json.Value> = []
+    for g in GROUPS { groups.push(jobj([("name", jstr(g.name)), ("description", jstr(g.about))])) }
+    let (w, h) = form.size()
+    jobj([
+        ("form_factor", jstr(form.name())),
+        ("size", jlist([jfloat32(w), jfloat32(h)])),
+        ("keys", jlist(move keys)),
+        ("groups", jlist(move groups)),
+    ])
+}
+
+/// One change to the lighting settings.
+priv enum LightingEdit {
+    Replace { lighting: Lighting },
+    Effect { effect: Effect },
+    Reactive { reactive: Reactive },
+    /// One solid color, without overrides.
+    Fill { color: Rgb },
+    SetKeys { keys: Vec<KeyColor> },
+    ClearKeys { codes: Vec<u8> },
+    ClearAll,
+    Brightness { level: u8 },
+}
+
+priv fn LightingEdit.apply(e: LightingEdit, mut l: Lighting) {
+    match e {
+        .Replace { lighting } => l = lighting.clone(),
+        .Effect { effect } => l.effect = effect,
+        .Reactive { reactive } => l.reactive = reactive,
+        .Fill { color } => {
+            l.effect = .Static { color }
+            l.keys = []
+        }
+        .SetKeys { keys } => for k in keys { l.set_key(k.key, k.color) },
+        .ClearKeys { codes } => l.keys.retain({ k => !has_code(codes.view_of(), k.key) }),
+        .ClearAll => l.keys = [],
+        .Brightness { level } => l.brightness = level,
+    }
+}
+
+/// Write settings to disk unless newer ones are already there.
+priv fn Saved.save_lighting(mut last: Saved, store: Store, l: Lighting, turn: u64) needs { std.sys.Fs } fails { ApiError } {
+    if turn < last.lighting { return }
+    try { store.save_lighting(l)? } catch { e => fail store_failed(e) }
+    last.lighting = turn
+}
+
+priv fn Saved.save_oled(mut last: Saved, store: Store, m: OledMode, turn: u64) needs { std.sys.Fs } fails { ApiError } {
+    if turn < last.oled { return }
+    try { store.save_oled(m)? } catch { e => fail store_failed(e) }
+    last.oled = turn
+}
+
+/// Apply `edit` to the lighting, save it, and reply with the result.
+priv fn Shared.change_lighting(s: Shared, edit: LightingEdit) -> std.json.Value needs { std.os.Libc, std.sys.Fs } fails { ApiError } {
+    let (lighting, turn) = s.state.with({ mut st =>
+        edit.apply(mut st.settings.lighting)
+        (st.settings.lighting.clone(), st.next_turn())
+    })
+    s.wake()
+    let store = s.store
+    s.saved.with_try(|mut last: Saved| { last.save_lighting(store, lighting, turn)? })
+    lighting.to_json()
+}
+
+/// Switch the OLED to `mode`, save it, and reply with its summary.
+priv fn Shared.change_oled(s: Shared, mode: OledMode) -> std.json.Value needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let now: u64 = std.sys.Clock.now()
+    let turn: u64 = s.state.with({ mut st =>
+        st.settings.oled = mode.clone()
+        st.oled_since = .Some(now)
+        st.next_turn()
+    })
+    s.wake()
+    let store = s.store
+    s.saved.with_try(|mut last: Saved| { last.save_oled(store, mode, turn)? })
+    jobj([("mode", mode.summary())])
+}
+
+pub fn bad_shape(e: BadJson) -> ApiError { bad_request("${JSON_SHAPE}${e.why}") }
+
+priv fn decode_lighting(v: std.json.Value) -> Lighting fails { ApiError } {
+    try { Lighting.from_json(v)? } catch { e => fail bad_shape(e) }
+}
+
+priv fn body_color(v: std.json.Value) -> Rgb fails { ApiError } { try { color_in(v, "color")? } catch { e => fail bad_shape(e) } }
+
+priv fn set_reactive(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Fs } fails { ApiError } {
+    let v = r.json()?
+    let reactive = try { Reactive.from_json(v)? } catch { e => fail bad_shape(e) }
+    if reactive is .Ripple { speed, width, .. } && !(speed > 0.0 && width > 0.0) { fail bad_request("ripple speed and width must be above 0") }
+    s.change_lighting(.Reactive { reactive })?
+}
+
+/// Colors by selector (key names, groups), in alphabetical order.
+priv fn set_keys(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Fs } fails { ApiError } {
+    let v = json_sorted(r.json()?)
+    let form = s.form()
+    let found: Vec<KeyColor> = []
+    let keys = try { need(v, "keys")? } catch { e => fail bad_shape(e) }
+    let .Object { keys: names, values } = keys else { fail bad_shape(in_field("keys", wrong_type(keys, "a map"))) }
+    let colors: Vec<Rgb> = []
+    for i in 0..names.len() { colors.push(try { color_of(values.get(i))? } catch { e => fail bad_shape(in_field("keys.${names.get(i)}", e)) }) }
+    for i in 0..names.len() {
+        for key in resolve_or_fail(names.get(i), form)? { found.push(KeyColor { key, color: colors[i] }) }
+    }
+    s.change_lighting(.SetKeys { keys: move found })?
+}
+
+/// Clear the overrides of a selector, or all of them without one.
+priv fn clear_keys(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Fs } fails { ApiError } {
+    let selector = member(r.json()?, "keys")
+    if selector.is_null() { return s.change_lighting(.ClearAll)? }
+    let codes = resolve_or_fail(try { text_of(selector)? } catch { e => fail bad_shape(in_field("keys", e)) }, s.form())?
+    s.change_lighting(.ClearKeys { codes: move codes })?
+}
+
+priv fn set_brightness(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Fs } fails { ApiError } {
+    let v = r.json()?
+    let level: u8 = try { u8_in(v, "brightness")? } catch { e => fail bad_shape(e) }
+    if level > 100 { fail bad_request("brightness must be 0-100") }
+    s.change_lighting(.Brightness { level })?
+}
+
+/// Longest flash or notification.
+priv const MAX_SHOW_MS: u64 = 600_000
+
+/// When something shown for `ms` from `now` on runs out.
+priv fn shown_until(now: u64, ms: u64) -> u64 { now + std.num.min(ms, MAX_SHOW_MS) * 1_000_000 }
+
+priv struct FlashRequest { keys: str, color: Rgb, duration_ms: u64, blink_ms: Option<u32> }
+
+priv fn FlashRequest.from_json(v: std.json.Value) -> FlashRequest fails { BadJson } {
+    let blink = member(v, "blink_ms")
+    FlashRequest {
+        keys: text_in(v, "keys")?,
+        color: color_in(v, "color")?,
+        duration_ms: u64_or(v, "duration_ms", 1000)?,
+        blink_ms: if blink.is_null() { .None } else { .Some(u32_in(v, "blink_ms")?) },
+    }
+}
+
+priv fn flash_keys(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { ApiError } {
+    let v = r.json()?
+    let f = try { FlashRequest.from_json(v)? } catch { e => fail bad_shape(e) }
+    let keys = resolve_or_fail(f.keys, s.form())?
+    let now: u64 = std.sys.Clock.now()
+    s.state.with({ mut st =>
+        st.add_flash(Flash { keys: keys.clone(), color: f.color, started: now, until: shown_until(now, f.duration_ms), blink_ms: f.blink_ms })
+    })
+    s.wake()
+    jobj([("ok", jbool(true)), ("duration_ms", jint(f.duration_ms))])
+}
+
+/// The colors on the keyboard. The reactive layer is left out, so the API
+/// never reveals what is being typed.
+priv fn lighting_frame(s: Shared) -> std.json.Value {
+    let frame = s.state.with({ mut st => st.frame_lighting.clone() })
+    let keys: Vec<(str, std.json.Value)> = []
+    for k in frame.colors { keys.push((key_name(k.key), jcolor(k.color))) }
+    jobj([("mode", jstr(frame.mode.name())), ("keys", jobj(move keys))])
+}
+
+priv fn check_clock(format: str) needs { std.sys.Clock } fails { ApiError } {
+    let _ = strftime(format, local_now()) ?? fail bad_request("invalid strftime format ${quoted(format)}")
+}
+
+priv fn put_oled(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let v = r.json()?
+    let mode = try { OledMode.from_json(v)? } catch { e => fail bad_shape(e) }
+    if mode is .Clock { format } { check_clock(format)? }
+    if mode is .Image { frames, .. } && frames.len() == 0 { fail bad_request("image needs at least one frame") }
+    s.change_oled(mode)?
+}
+
+priv fn oled_text(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let v = r.json()?
+    let mode: OledMode = try { .Text { text: text_in(v, "text")?, align: align_or_center(v)? } } catch { e => fail bad_shape(e) }
+    s.change_oled(mode)?
+}
+
+priv fn oled_clock(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let format: str = DEFAULT_CLOCK
+    if r.body.len() > 0 {
+        let got = member(parse_body(r.body.view_of())?, "format")
+        if !got.is_null() { format = try { text_of(got)? } catch { BadJson { why } => fail bad_request(why) } }
+    }
+    check_clock(format)?
+    s.change_oled(.Clock { format })?
+}
+
+priv fn notify(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { ApiError } {
+    let v = r.json()?
+    let (text, ms): (str, u64) = try { (text_in(v, "text")?, u64_or(v, "duration_ms", 5000)?) } catch { e => fail bad_shape(e) }
+    let until: u64 = shown_until(std.sys.Clock.now(), ms)
+    s.state.with({ mut st => st.notification = .Some(Notification { text: text.clone(), until }) })
+    s.wake()
+    jobj([("ok", jbool(true)), ("duration_ms", jint(ms))])
+}
+
+/// `/v1/profiles/{name}` and `/v1/profiles/{name}/apply`.
+priv fn handle_profile(s: Shared, r: Request) -> std.json.Value needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let parts = path_parts(r.path, "/v1/profiles/")?
+    let name: str = parts[0].clone()
+    if parts.len() == 2 && parts[1] == "apply" {
+        if r.method != "POST" { fail wrong_method(r) }
+        return s.apply_profile(name)?
+    }
+    if parts.len() != 1 || name.len == 0 { fail no_endpoint() }
+    match r.method {
+        "GET" => {
+            let p = try { s.store.load_profile(name)? } catch { e => fail store_failed(e) }
+            jobj([("name", jstr(name)), ("lighting", p.lighting.to_json()), ("oled", p.oled.summary())])
+        }
+        "PUT" => {
+            let settings = s.state.with({ mut st => st.settings.clone() })
+            try { s.store.save_profile(name, settings)? } catch { e => fail store_failed(e) }
+            jobj([("saved", jstr(name))])
+        }
+        "DELETE" => {
+            try { s.store.delete_profile(name)? } catch { e => fail store_failed(e) }
+            jobj([("deleted", jstr(name))])
+        }
+        _ => fail wrong_method(r),
+    }
+}
+
+priv fn Shared.apply_profile(s: Shared, name: str) -> std.json.Value needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let store = s.store
+    let p = try { store.load_profile(name)? } catch { e => fail store_failed(e) }
+    let now: u64 = std.sys.Clock.now()
+    let turn: u64 = s.state.with({ mut st =>
+        st.settings = p.clone()
+        st.oled_since = .Some(now)
+        st.next_turn()
+    })
+    s.wake()
+    s.saved.with_try(|mut last: Saved| { last.save_lighting(store, p.lighting, turn)? })
+    s.saved.with_try(|mut last: Saved| { last.save_oled(store, p.oled, turn)? })
+    jobj([("applied", jstr(name))])
+}

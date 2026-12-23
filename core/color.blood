@@ -1,0 +1,171 @@
+namespace apexkb_blood
+
+/// A 24-bit RGB color. Written as a `#rrggbb` string in JSON.
+@derive(Copy, Eq, Show)
+pub struct Rgb { r: u8, g: u8, b: u8 }
+
+pub const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+
+/// Text that names no color.
+pub struct BadColor { text: str }
+
+/// A named color accepted anywhere a color is parsed.
+priv struct NamedColor { name: str, color: Rgb }
+
+priv const NAMED_COLORS: [NamedColor; 14] = [
+    NamedColor { name: "off", color: Rgb { r: 0, g: 0, b: 0 } },
+    NamedColor { name: "black", color: Rgb { r: 0, g: 0, b: 0 } },
+    NamedColor { name: "white", color: Rgb { r: 255, g: 255, b: 255 } },
+    NamedColor { name: "red", color: Rgb { r: 255, g: 0, b: 0 } },
+    NamedColor { name: "green", color: Rgb { r: 0, g: 255, b: 0 } },
+    NamedColor { name: "blue", color: Rgb { r: 0, g: 0, b: 255 } },
+    NamedColor { name: "yellow", color: Rgb { r: 255, g: 200, b: 0 } },
+    NamedColor { name: "orange", color: Rgb { r: 255, g: 80, b: 0 } },
+    NamedColor { name: "cyan", color: Rgb { r: 0, g: 255, b: 255 } },
+    NamedColor { name: "teal", color: Rgb { r: 0, g: 160, b: 128 } },
+    NamedColor { name: "magenta", color: Rgb { r: 255, g: 0, b: 255 } },
+    NamedColor { name: "purple", color: Rgb { r: 128, g: 0, b: 255 } },
+    NamedColor { name: "pink", color: Rgb { r: 255, g: 40, b: 120 } },
+    NamedColor { name: "warm", color: Rgb { r: 255, g: 140, b: 60 } },
+]
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgb { Rgb { r, g, b } }
+
+/// Round to the nearest channel value, saturating at 0 and 255.
+priv fn channel(x: f32) -> u8 { std.f32.round(x).to_u8() }
+
+/// Hue in degrees, saturation and value in `0.0..=1.0`.
+pub fn Rgb.from_hsv(hue: f32, s: f32, v: f32) -> Rgb {
+    let h: f32 = std.f32.rem_euclid(hue, 360.0) / 60.0
+    let c: f32 = v * s
+    // `h` is never negative, so its remainder by 2 needs no sign handling.
+    let half: f32 = std.f32.trunc(h / 2.0)
+    let x: f32 = c * (1.0 - std.f32.abs(h - 2.0 * half - 1.0))
+    let z: f32 = 0.0
+    let (r, g, b) = match h.to_u8() {
+        0 => (c, x, z),
+        1 => (x, c, z),
+        2 => (z, c, x),
+        3 => (z, x, c),
+        4 => (x, z, c),
+        _ => (c, z, x),
+    }
+    let m: f32 = v - c
+    Rgb { r: channel((r + m) * 255.0), g: channel((g + m) * 255.0), b: channel((b + m) * 255.0) }
+}
+
+/// Multiply every channel by `factor` (clamped to `0.0..=1.0`).
+pub fn Rgb.scale(c: Rgb, factor: f32) -> Rgb {
+    let f: f32 = std.f32.clamp(factor, 0.0, 1.0)
+    Rgb { r: channel(c.r.to_f32() * f), g: channel(c.g.to_f32() * f), b: channel(c.b.to_f32() * f) }
+}
+
+priv fn mix(a: u8, b: u8, t: f32) -> u8 { channel(a.to_f32() + (b.to_f32() - a.to_f32()) * t) }
+
+/// Linear blend from `a` (t = 0) to `b` (t = 1).
+pub fn Rgb.lerp(a: Rgb, b: Rgb, at: f32) -> Rgb {
+    let t: f32 = std.f32.clamp(at, 0.0, 1.0)
+    Rgb { r: mix(a.r, b.r, t), g: mix(a.g, b.g, t), b: mix(a.b, b.b, t) }
+}
+
+/// The color as `#rrggbb`.
+pub fn Rgb.hex(c: Rgb) -> str {
+    let s: str = "#"
+    s.push_hex_u64(c.r.to_u64(), 2)
+    s.push_hex_u64(c.g.to_u64(), 2)
+    s.push_hex_u64(c.b.to_u64(), 2)
+    s
+}
+
+/// ASCII letters lowered, everything else kept.
+pub fn lower_ascii(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len)
+    let bytes: [u8] = s
+    for b in bytes { out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The value of one hex digit.
+pub fn nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+pub fn Rgb.parse(text: str) -> Rgb fails { BadColor } {
+    let t: str = lower_ascii(text.trim())
+    for n in NAMED_COLORS {
+        if n.name == t { return n.color }
+    }
+    let all: [u8] = t
+    let hex: [u8] = if all.len > 0 && all[0] == '#' { all[1..all.len] } else { all }
+    if hex.len != 3 && hex.len != 6 { fail BadColor { text: text.clone() } }
+    let d: [u8; 6] = [0; 6]
+    for i in 0..hex.len {
+        let .Some(v) = nibble(hex[i]) else { fail BadColor { text: text.clone() } }
+        d[i] = v
+    }
+    if hex.len == 3 { return rgb(d[0] * 17, d[1] * 17, d[2] * 17) }
+    rgb(d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5])
+}
+
+pub fn BadColor.message(e: BadColor) -> str {
+    "invalid color ${quoted(e.text)}: use #rrggbb, #rgb or a name like red/blue/off"
+}
+
+/// `s` in double quotes, with quotes, backslashes and control characters
+/// escaped the way Rust's `{:?}` does it.
+pub fn quoted(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        let v: u32 = c
+        if v == 34 {
+            out.push("\\\"")
+        } else if v == 92 {
+            out.push("\\\\")
+        } else if v == 10 {
+            out.push("\\n")
+        } else if v == 13 {
+            out.push("\\r")
+        } else if v == 9 {
+            out.push("\\t")
+        } else if v == 0 {
+            out.push("\\0")
+        } else if v < 32 || v == 127 {
+            out.push("\\u{")
+            out.push_hex_u64(v.to_u64(), 1)
+            out.push("}")
+        } else {
+            out.push_scalar(v)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+test "color parses hex and names" {
+    assert Rgb.parse("#ff8000")? == rgb(255, 128, 0)
+    assert Rgb.parse("0f0")? == rgb(0, 255, 0)
+    assert Rgb.parse("Red")? == rgb(255, 0, 0)
+    for bad in ["#12345", "nope", "", "#"] {
+        let refused: bool = try { let _ = Rgb.parse(bad)?; false } catch { BadColor { .. } => true }
+        assert refused
+    }
+}
+
+test "color hsv primaries" {
+    assert Rgb.from_hsv(0.0, 1.0, 1.0) == rgb(255, 0, 0)
+    assert Rgb.from_hsv(120.0, 1.0, 1.0) == rgb(0, 255, 0)
+    assert Rgb.from_hsv(240.0, 1.0, 1.0) == rgb(0, 0, 255)
+    assert Rgb.from_hsv(-120.0, 1.0, 1.0) == rgb(0, 0, 255)
+}
+
+test "color hex roundtrip" {
+    assert rgb(1, 2, 3).hex() == "#010203"
+    assert Rgb.parse(rgb(1, 2, 3).hex())? == rgb(1, 2, 3)
+}
+
+test "quoted text escapes like Rust" {
+    assert quoted("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\""
+}

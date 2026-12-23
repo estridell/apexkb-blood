@@ -1,0 +1,10 @@
+/// apexkb: control SteelSeries Apex keyboards on Linux, without SteelSeries GG.
+Package {
+    name: "apexkb_blood"
+    version: "0.1.0"
+    entry: "apexkb_blood.main"
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "semver", source: .Blood }]
+    // Linux calls that no public Blood service covers: `ioctl` moves feature reports through hidraw,
+    // `prctl` turns off huge pages and `eventfd` wakes the render loop.
+    ffi: Ffi { symbols: ["ioctl", "prctl", "eventfd"] }
+}

@@ -1,0 +1,338 @@
+namespace apexkb_blood
+
+// API for the keyboard's onboard profile slots.
+//
+// Slots are numbered 1-5 here, like GG's Config 1-5. Reads change nothing on
+// the keyboard. Every edit reads the slot first, changes only the bytes it is
+// about, and is a dry run unless the request asks to write. Before a write the
+// slot's old bytes are saved (see store.blood), and after it the slot is read
+// back and compared.
+
+/// Bytes read from an onboard file when no length is given: 12 buffers,
+/// enough for either profile schema.
+priv const DEFAULT_FILE_LEN: u64 = 12 * BUFFER_LEN
+
+/// The services an onboard request uses.
+priv bundle OnboardIo = { std.os.Libc, Hid, std.sys.Fs, std.sys.Clock, std.Log }
+
+priv fn keyboard_failed(e: KeyboardError) -> ApiError {
+    let status: u64 = match e { .Profile { error } => if error is .Empty { 404 } else { 400 }, _ => 500 }
+    ApiError { status, why: e.message() }
+}
+
+priv fn profile_failed(e: ProfileError) -> ApiError { keyboard_failed(.Profile { error: e.clone() }) }
+
+/// Something to do with the keyboard's onboard storage.
+priv enum OnboardJob {
+    List,
+    Read { slot: u8, bytes: bool },
+    Select { slot: u8 },
+    Edit { slot: u8, write: bool, edit: Edit },
+    Restore { slot: u8, write: bool, profile: Profile },
+    ReadFile { id: u16, len: u64 },
+}
+
+/// Do `job` between two frames. It may switch profiles, which changes what
+/// the board shows, so everything is written again after.
+priv fn Shared.run_job(s: Shared, job: OnboardJob) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    if s.is_stopping() { fail ApiError { status: 503, why: "the daemon is shutting down" } }
+    defer s.render.ring()
+    let store = s.store
+    s.board.with_try(|mut b: Board| -> std.json.Value { job.run(store, mut b)? })
+}
+
+priv fn OnboardJob.run(job: OnboardJob, store: Store, mut b: Board) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    b.out = Output.new()
+    let .Some(kb) = b.keyboard else { fail ApiError { status: 503, why: "no keyboard connected" } }
+    match job {
+        .List => list_slots(kb)?,
+        .Read { slot, bytes } => read_slot(kb, slot, bytes)?,
+        .Select { slot } => select_slot(kb, slot)?,
+        .Edit { slot, write, edit } => edit_slot(store, kb, slot, write, edit)?,
+        .Restore { slot, write, profile } => restore_slot(store, kb, slot, write, profile)?,
+        .ReadFile { id, len } => read_onboard_file(kb, id, len)?,
+    }
+}
+
+/// `/v1/onboard/slots/{slot}...` and `/v1/onboard/files/{file}`.
+pub fn handle_onboard(s: Shared, r: Request) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    let parts = path_parts(r.path, "/v1/onboard/")?
+    if parts.len() == 2 && parts[0] == "files" {
+        if r.method != "GET" { fail wrong_method(r) }
+        return s.run_job(file_job(r, parts[1])?)?
+    }
+    if parts.len() < 2 || parts.len() > 3 || parts[0] != "slots" { fail no_endpoint() }
+    let slot: u8 = std.num.parse_u8(parts[1]) ?? fail bad_request("${quoted(parts[1])} is not a slot number")
+    match "${r.method} ${if parts.len() == 3 { parts[2].clone() } else { "" }}" {
+        "GET " => {
+            check_slot_number(slot)?
+            let bytes: bool = r.flag("bytes", false)?
+            s.run_job(.Read { slot, bytes })?
+        }
+        "PUT " => s.run_job(restore_job(r, slot)?)?,
+        "POST select" => {
+            check_slot_number(slot)?
+            s.run_job(.Select { slot })?
+        }
+        "POST remap" => s.run_job(remap_job(r, slot)?)?,
+        "POST name" => s.run_job(name_job(r, slot)?)?,
+        "POST oled" => s.run_job(oled_job(r, slot)?)?,
+        _ => {
+            let known: bool = parts.len() == 2 || has_word("select remap name oled", parts[2])
+            fail (if known { wrong_method(r) } else { no_endpoint() })
+        }
+    }
+}
+
+priv fn has_word(words: str, word: str) -> bool {
+    for w in words.split(" ") { if w == word { return true } }
+    false
+}
+
+priv fn check_slot_number(slot: u8) fails { ApiError } {
+    if slot < 1 || slot > SLOTS { fail bad_request("slot ${slot} does not exist (1-${SLOTS})") }
+}
+
+pub fn Action.to_json(a: Action) -> std.json.Value {
+    match a {
+        .Default => jobj([("type", jstr("default"))]),
+        .Key { key } => jobj([("type", jstr("key")), ("key", jstr(key_name(key)))]),
+        .Combo { keys } => {
+            let names: Vec<std.json.Value> = []
+            for k in keys { names.push(jstr(key_name(k))) }
+            jobj([("type", jstr("combo")), ("keys", jlist(move names))])
+        }
+        .Mouse { button } => jobj([("type", jstr("mouse")), ("button", jint(button.to_u64()))]),
+        .Media { codes } => jobj([("type", jstr("media")), ("codes", jstr(codes))]),
+        .Meta { codes } => jobj([("type", jstr("meta")), ("codes", jstr(codes))]),
+        .Macro { index } => jobj([("type", jstr("macro")), ("index", jint(index.to_u64()))]),
+        .Other { function, codes } => jobj([("type", jstr("other")), ("function", jint(function.to_u64())), ("codes", jstr(codes))]),
+    }
+}
+
+/// What a profile holds, for the API.
+pub fn Profile.summary(p: Profile) -> std.json.Value {
+    let mappings: Vec<std.json.Value> = []
+    for layer in [Layer.Base, Layer.Meta] {
+        for m in p.mappings(layer) {
+            mappings.push(jobj([("key", jstr(key_name(m.key))), ("layer", jstr(layer.name())), ("action", m.action.to_json())]))
+        }
+    }
+    let l = p.lighting()
+    jobj([
+        ("name", jstr(p.name())),
+        ("schema", jstr(p.schema.name())),
+        ("checksum_ok", jbool(p.checksum_ok())),
+        ("meta_key", if p.meta_key() is .Some(k) { jstr(key_name(k)) } else { .Null }),
+        ("mappings", jlist(move mappings)),
+        ("lighting", jobj([
+            ("lock_key_color", jcolor(l.lock_key_color)),
+            ("meta_key_color", jcolor(l.meta_key_color)),
+            ("disabled_win_key_color", jcolor(l.disabled_win_key_color)),
+            ("meta_key_dimmer", jint(l.meta_key_dimmer.to_u64())),
+            ("idle_dimmer", jint(l.idle_dimmer.to_u64())),
+            ("idle_timeout_ms", jint(l.idle_timeout_ms.to_u64())),
+        ])),
+        ("oled", jstr(p.oled().to_base64())),
+        ("macro_bytes", jint(p.macro_bytes())),
+        ("guid", jstr(p.guid())),
+    ])
+}
+
+/// The reply to `GET /v1/onboard/slots`.
+pub fn handle_slot_list(s: Shared) -> std.json.Value needs { OnboardIo } fails { ApiError } { s.run_job(.List)? }
+
+/// The name of every slot.
+priv fn list_slots(kb: Keyboard) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    let slots: Vec<std.json.Value> = []
+    for i in 0..SLOTS {
+        let number = jint(i.to_u64() + 1)
+        let found: std.json.Value = try {
+            let p = kb.read_profile(i)?
+            jobj([("slot", number.clone()), ("name", jstr(p.name())), ("schema", jstr(p.schema.name())), ("checksum_ok", jbool(p.checksum_ok()))])
+        } catch {
+            KeyboardError.Profile { error } => jobj([("slot", number.clone()), ("error", jstr(error.message()))]),
+            e => fail keyboard_failed(e),
+        }
+        slots.push(found)
+    }
+    jobj([("slots", jlist(move slots))])
+}
+
+priv fn read_slot(kb: Keyboard, slot: u8, bytes: bool) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    let p = try { kb.read_profile(slot - 1)? } catch { e => fail keyboard_failed(e) }
+    let pairs: Vec<(str, std.json.Value)> = [("slot", jint(slot.to_u64())), ("profile", p.summary())]
+    if bytes { pairs.push(("bytes", jstr(base64(p.bytes.view_of())))) }
+    jobj(move pairs)
+}
+
+priv fn select_slot(kb: Keyboard, slot: u8) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    try { kb.select_profile(slot - 1)? } catch { e => fail keyboard_failed(e) }
+    jobj([("selected", jint(slot.to_u64()))])
+}
+
+/// One change to a profile, and what the reply calls it.
+priv enum Edit {
+    Remap { key: u8, to: u8, layer: Layer },
+    Name { name: str },
+    Oled { frame: Frame, count: u64 },
+}
+
+priv fn Edit.describe(e: Edit) -> str {
+    match e {
+        .Remap { key, to, layer } => if key == to {
+            "${key_name(key)} types itself (${layer.name()} layer)"
+        } else {
+            "${key_name(key)} -> ${key_name(to)} (${layer.name()} layer)"
+        },
+        .Name { name } => "name ${quoted(name)}",
+        .Oled { count, .. } => if count > 1 { "OLED image (first of ${count} frames)" } else { "OLED image" },
+    }
+}
+
+priv fn Edit.apply(e: Edit, mut p: Profile) fails { ApiError } {
+    match e {
+        .Remap { key, to, layer } => {
+            if p.meta_key() == .Some(key) && to != key {
+                fail bad_request("${key_name(key)} is this profile's META key; remapping it would lock out the META layer")
+            }
+            let mapping = if to == key { Mapping.stock(layer, key) } else { Mapping.key(to) }
+            try { p.set_mapping(layer, key, mapping)? } catch { why => fail profile_failed(why) }
+        }
+        .Name { name } => try { p.set_name(name)? } catch { why => fail profile_failed(why) },
+        .Oled { frame, .. } => p.set_oled(frame),
+    }
+}
+
+/// Read `slot`, apply `edit`, and write the result if `write` and something
+/// changed.
+priv fn edit_slot(store: Store, kb: Keyboard, slot: u8, write: bool, edit: Edit) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    let before = try { kb.read_profile(slot - 1)? } catch { e => fail keyboard_failed(e) }
+    if !before.checksum_ok() {
+        fail ApiError { status: 409, why: "slot ${slot} does not match its own checksum, so apexkb will not edit it" }
+    }
+    let after = before.clone()
+    edit.apply(mut after)?
+    let changed: bool = after != before
+    store_slot(store, kb, slot, before.bytes.view_of(), before.summary(), after, write, changed, edit.describe())?
+}
+
+/// If `write` and `changed`, save `old` (the slot's bytes before the write),
+/// write `after` to `slot`, and check that it reads back the same.
+priv fn store_slot(store: Store, kb: Keyboard, slot: u8, old: [u8], move before: std.json.Value, after: Profile, write: bool, changed: bool, change: str) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    let backup: std.json.Value = .Null
+    let written: bool = write && changed
+    if written {
+        backup = jstr(try { store.backup_onboard(slot, old)? } catch { e => fail ApiError { status: 500, why: e.message() } })
+        let back = try {
+            kb.write_profile(slot - 1, after)?
+            kb.read_profile(slot - 1)?
+        } catch { e => fail keyboard_failed(e) }
+        if back != after { fail ApiError { status: 500, why: "slot ${slot} read back different from what was written" } }
+        std.Log.info("wrote onboard profile: slot ${slot}, ${change}")
+    }
+    jobj([
+        ("slot", jint(slot.to_u64())),
+        ("change", jstr(change)),
+        ("changed", jbool(changed)),
+        ("written", jbool(written)),
+        ("selected", jbool(written)),
+        ("backup", move backup),
+        ("before", move before),
+        ("after", after.summary()),
+    ])
+}
+
+priv fn restore_job(r: Request, slot: u8) -> OnboardJob fails { ApiError } {
+    let profile = try { Profile.parse(r.body.view_of())? } catch { e => fail profile_failed(e) }
+    if !profile.checksum_ok() { fail bad_request("the profile does not match its own checksum") }
+    check_slot_number(slot)?
+    .Restore { slot, write: r.flag("write", false)?, profile }
+}
+
+/// Replace a slot with a payload saved earlier (`GET ...?bytes=true`, or a
+/// backup taken before a write). Unlike the other edits, this also works on a
+/// slot that is empty or fails its checksum, such as one left behind by a
+/// failed write.
+priv fn restore_slot(store: Store, kb: Keyboard, slot: u8, write: bool, new: Profile) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    let old = try { kb.read_file(profile_file(slot - 1), Schema.B.payload_len())? } catch { e => fail keyboard_failed(e) }
+    let before: std.json.Value = .Null
+    let changed: bool = true
+    let held: Option<Profile> = try { .Some(Profile.parse(old.view_of())?) } catch { _ => .None }
+    if held is .Some(h) && h.checksum_ok() {
+        if h.schema != new.schema {
+            fail bad_request("the profile is schema ${upper(new.schema)}, but the slot holds schema ${upper(h.schema)}")
+        }
+        before = h.summary()
+        changed = h != new
+    }
+    store_slot(store, kb, slot, old.view_of(), before, new, write, changed, "restore ${quoted(new.name())}")?
+}
+
+priv fn upper(s: Schema) -> str { match s { .A => "A", .B => "B" } }
+
+priv struct RemapRequest { key: str, to: str, layer: Layer, write: bool }
+
+priv fn RemapRequest.from_json(v: std.json.Value) -> RemapRequest fails { BadJson } {
+    let name: str = text_or(v, "layer", "base")?
+    let .Some(layer) = Layer.parse(name) else { fail BadJson { why: "layer: unknown variant `${name}`, expected `base` or `meta`" } }
+    RemapRequest { key: text_in(v, "key")?, to: text_in(v, "to")?, layer, write: bool_or(v, "write", false)? }
+}
+
+priv fn key_or_fail(name: str) -> u8 fails { ApiError } { parse_key(name) ?? fail bad_request(UnknownKey { name: name.clone() }.message()) }
+
+priv fn remap_job(r: Request, slot: u8) -> OnboardJob fails { ApiError } {
+    let v = r.json()?
+    let q = try { RemapRequest.from_json(v)? } catch { e => fail bad_shape(e) }
+    let key: u8 = key_or_fail(q.key)?
+    let to: u8 = key
+    if lower_ascii(q.to) != "default" {
+        to = key_or_fail(q.to)?
+        // Mappings send HID keyboard usages, modifiers included.
+        if to < 0x04 || to > 0xE7 { fail bad_request("${key_name(to)} cannot be sent by a mapping") }
+    }
+    check_slot_number(slot)?
+    .Edit { slot, write: q.write, edit: .Remap { key, to, layer: q.layer } }
+}
+
+priv fn name_job(r: Request, slot: u8) -> OnboardJob fails { ApiError } {
+    let v = r.json()?
+    let (name, write): (str, bool) = try { (text_in(v, "name")?, bool_or(v, "write", false)?) } catch { e => fail bad_shape(e) }
+    check_slot_number(slot)?
+    .Edit { slot, write, edit: .Name { name } }
+}
+
+/// Store an image as the slot's OLED picture. An animated image keeps its
+/// first frame.
+priv fn oled_job(r: Request, slot: u8) -> OnboardJob fails { ApiError } {
+    let write: bool = r.flag("write", false)?
+    let frames = r.image()?
+    check_slot_number(slot)?
+    .Edit { slot, write, edit: .Oled { frame: frames[0].frame.clone(), count: frames.len() } }
+}
+
+/// Raw bytes of an onboard file, for working out what the files hold. Only
+/// the profile (`0x0201`-`0x0205`) and lighting (`0x0301`-`0x0305`) files can
+/// be read.
+priv fn file_job(r: Request, file: str) -> OnboardJob fails { ApiError } {
+    let digits: [u8] = if file.starts_with("0x") { file[2..file.len] } else { file }
+    let id: u64 = parse_hex(digits) ?? 0x1_0000
+    if id > 0xFFFF { fail bad_request("${quoted(file)} is not a hex file id") }
+    if !is_slot_file(id, PROFILE_FILE) && !is_slot_file(id, LIGHTING_FILE) {
+        fail bad_request("file ${file_label(id)} is not a profile (0x0201-0x0205) or lighting (0x0301-0x0305) file")
+    }
+    let len: u64 = DEFAULT_FILE_LEN
+    if r.param("len")? is .Some(n) { len = std.num.parse_u64(n) ?? fail bad_request("len must be a number") }
+    if len == 0 || len > REGION_LEN { fail bad_request("len must be 1-${REGION_LEN}") }
+    .ReadFile { id: id.to_u16(), len }
+}
+
+/// Whether `id` is the file of one of the slots, which start at `first`.
+priv fn is_slot_file(id: u64, first: u16) -> bool { id >= first.to_u64() && id < first.to_u64() + SLOTS.to_u64() }
+
+priv fn file_label(id: u64) -> str { "0x${std.text.fmt_hex_u64(id, 4)}" }
+
+priv fn read_onboard_file(kb: Keyboard, id: u16, len: u64) -> std.json.Value needs { OnboardIo } fails { ApiError } {
+    let bytes = try { kb.read_file(id, len)? } catch { e => fail keyboard_failed(e) }
+    jobj([("file", jstr(file_label(id.to_u64()))), ("len", jint(bytes.len())), ("bytes", jstr(base64(bytes.view_of())))])
+}

@@ -1,0 +1,62 @@
+namespace apexkb_blood
+
+/// Machine-readable overview of the API, aimed at agents and GUI builders.
+pub const API_SCHEMA: str = r##"{
+"colors": "#rrggbb, #rgb, or one of: off black white red green blue yellow orange cyan teal magenta purple pink warm",
+"key_selectors": "comma/space separated key names (GET /v1/keys), raw codes like 0x87, or groups: all letters numbers fkeys wasd arrows nav modifiers numpad",
+"effects": {
+    "off": {},
+    "static": { "color": "color" },
+    "breathe": { "color": "color", "period_ms": 3000 },
+    "spectrum": { "period_ms": 10000 },
+    "wave": { "period_ms": 3000, "wavelength": 18.0, "direction": "right|left|up|down" },
+    "gradient": { "from": "color", "to": "color", "direction": "right|left|up|down" },
+    "twinkle": { "color": "color", "background": "#000000", "period_ms": 3000 },
+    "onboard": {}
+},
+"reactive": {
+    "off": "key presses are not read",
+    "keys": { "color": "#ffffff", "fade_ms": 500 },
+    "ripple": { "color": "#ffffff", "fade_ms": 1000, "speed": 20.0, "width": 1.5 }
+},
+"oled_modes": {
+    "release": "apexkb clears the OLED once and stops drawing on it",
+    "blank": "screen off",
+    "text": { "text": "string", "align": "left|center|right" },
+    "image": "POST raw PNG/JPEG/BMP/GIF bytes to /v1/oled/image?fit=contain|cover|stretch&dither=true&invert=false&threshold=128",
+    "clock": { "format": "%H:%M (strftime)" },
+    "sysinfo": "CPU and RAM bars (default)"
+},
+"endpoints": [
+    "GET  /v1/status",
+    "GET  /v1/keys[?form=tkl|full]",
+    "GET  /v1/lighting | PUT /v1/lighting {effect, keys, reactive, brightness}",
+    "POST /v1/lighting/effect {type, ...params}",
+    "POST /v1/lighting/reactive {type, ...params}",
+    "POST /v1/lighting/fill {color}",
+    "POST /v1/lighting/keys {keys: {selector: color}}",
+    "POST /v1/lighting/keys/clear {keys?: selector}",
+    "PUT  /v1/lighting/brightness {brightness: 0-100}",
+    "POST /v1/lighting/flash {keys, color, duration_ms?, blink_ms?}",
+    "GET  /v1/lighting/frame",
+    "GET  /v1/oled | PUT /v1/oled {type, ...}",
+    "GET  /v1/oled/preview",
+    "POST /v1/oled/text {text, align?}",
+    "POST /v1/oled/image?... (raw image body)",
+    "POST /v1/oled/clock {format?}",
+    "POST /v1/oled/sysinfo | /v1/oled/blank | /v1/oled/release",
+    "POST /v1/oled/notify {text, duration_ms?}",
+    "GET  /v1/profiles",
+    "GET|PUT|DELETE /v1/profiles/{name}",
+    "POST /v1/profiles/{name}/apply",
+    "GET  /v1/onboard/slots (name of each slot 1-5)",
+    "GET  /v1/onboard/slots/{slot}[?bytes=true] (decode a slot; bytes = raw payload, base64)",
+    "PUT  /v1/onboard/slots/{slot}?write=true (raw payload body: restore a saved slot)",
+    "POST /v1/onboard/slots/{slot}/select (switch the keyboard to a slot)",
+    "POST /v1/onboard/slots/{slot}/remap {key, to: key|default, layer?: base|meta, write?}",
+    "POST /v1/onboard/slots/{slot}/name {name, write?}",
+    "POST /v1/onboard/slots/{slot}/oled?write=true&fit=...&dither=...&threshold=...&invert=... (raw image body)",
+    "GET  /v1/onboard/files/{file}[?len=N] (raw bytes of file 0x0201-0x0205 or 0x0301-0x0305, base64)"
+],
+"onboard": "Slots 1-5 are the profiles stored in the keyboard (GG's Config 1-5). Edits read the slot, change only what they are about, and are dry runs unless write is true; a write is read back and compared, and switches the keyboard to that slot. Rendering pauses while the keyboard is read or written (about 0.3 s per read)."
+}"##

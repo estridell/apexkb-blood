@@ -1,0 +1,245 @@
+namespace apexkb_blood
+
+// The daemon's JSON replies as text for people.
+
+/// A number or other value inside a sentence; strings go without quotes.
+priv fn plain(v: std.json.Value) -> str {
+    if v.is_str() { text_of(v) ?? "" } else { v.encode() }
+}
+
+priv fn plain_at(v: std.json.Value, key: str) -> str { plain(member(v, key)) }
+priv fn is_true(v: std.json.Value, key: str) -> bool { bool_of(member(v, key)) ?? false }
+priv fn number_at(v: std.json.Value, key: str) -> u64 { uint_of(member(v, key), 0xFFFF_FFFF_FFFF_FFFF, "u64") ?? 0 }
+
+/// The items of a list member; none if it is something else.
+priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if member(v, key) is .List { items: list } { for i in 0..list.len() { out.push(list.get(i).clone()) } }
+    out
+}
+
+/// The members of an object, by name; none if it is something else.
+priv fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if json_sorted(v) is .Object { keys, values } { for i in 0..keys.len() { out.push((keys.get(i).clone(), values.get(i).clone())) } }
+    out
+}
+
+priv fn names_in(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in items(v, key) { if i.is_str() { out.push(plain(i)) } }
+    out
+}
+
+/// `wave (direction=right, period_ms=3000)`.
+priv fn describe_effect(e: std.json.Value) -> str {
+    let params: Vec<str> = []
+    for (k, v) in members(e) { if k != "type" { params.push("${k}=${plain(v)}") } }
+    let kind: str = text_at(e, "type", "?")
+    if params.is_empty() { kind } else { "${kind} (${join_words(params, ", ")})" }
+}
+
+pub fn format_lighting(l: std.json.Value) -> str {
+    let overrides: u64 = members(member(l, "keys")).len()
+    "effect: ${describe_effect(member(l, "effect"))}\nkey overrides: ${overrides}\nreactive: ${describe_effect(member(l, "reactive"))}\nbrightness: ${plain_at(l, "brightness")}%"
+}
+
+priv fn describe_oled(m: std.json.Value) -> str {
+    match text_at(m, "type", "?") {
+        "text" => "text ${quoted(text_at(m, "text", ""))}",
+        "image" => "image ${text_at(m, "name", "")} (${plain_at(m, "frame_count")} frames)",
+        "clock" => "clock ${text_at(m, "format", "")}",
+        "release" => "released (keyboard's own screen)",
+        other => other.clone(),
+    }
+}
+
+priv fn push_notification(mut out: str, v: std.json.Value) {
+    let n: std.json.Value = member(v, "notification")
+    if n.is_str() { out.push("\nnotification: ${quoted(plain(n))}") }
+}
+
+pub fn format_oled(v: std.json.Value) -> str {
+    let out: str = "oled: ${describe_oled(member(v, "mode"))}"
+    push_notification(mut out, v)
+    out
+}
+
+pub fn format_status(v: std.json.Value) -> str {
+    let out: str = ""
+    let daemon: str = text_at(v, "version", VERSION)
+    if daemon != VERSION { out.push("daemon: ${daemon} (this CLI is ${VERSION}; restart the daemon)\n") }
+    if is_true(v, "connected") {
+        let d: std.json.Value = member(v, "device")
+        out.push("keyboard: ${text_at(d, "model", "?")} (fw ${text_at(d, "firmware", "?")}, ${text_at(d, "hidraw", "?")})\n")
+    } else {
+        out.push("keyboard: not connected (${text_at(v, "error", "waiting")})\n")
+    }
+    out.push(format_lighting(member(v, "lighting")))
+    out.push("\noled: ${describe_oled(member(v, "oled"))}")
+    push_notification(mut out, v)
+    let profiles: Vec<str> = names_in(v, "profiles")
+    if !profiles.is_empty() { out.push("\nprofiles: ${join_words(profiles, ", ")}") }
+    out
+}
+
+pub fn format_keys(v: std.json.Value) -> str {
+    let out: str = "${text_at(v, "form_factor", "?")} layout\n\nkeys:"
+    let used: u64 = 100
+    for k in items(v, "keys") {
+        let name: str = text_at(k, "name", "?")
+        if used + name.len > 78 {
+            out.push("\n")
+            used = 0
+        } else {
+            out.push(" ")
+        }
+        out.push(name)
+        used += name.len + 1
+    }
+    out.push("\n\ngroups:")
+    for g in items(v, "groups") {
+        out.push("\n  ")
+        out.push_pad_end(text_at(g, "name", ""), 10, SPACE)
+        out.push(" ${text_at(g, "description", "")}")
+    }
+    out
+}
+
+pub fn format_frame(v: std.json.Value) -> str {
+    let mode: str = text_at(v, "mode", "")
+    if mode == "onboard" { return "onboard lighting (keyboard controls the LEDs)" }
+    let lines: Vec<str> = []
+    for (k, c) in members(member(v, "keys")) {
+        let line: str = ""
+        line.push_pad_end(k, 14, SPACE)
+        line.push(" ${plain(c)}")
+        lines.push(line)
+    }
+    let keys: str = join_words(lines, "\n")
+    if mode == "overlay" { "onboard lighting, with these keys set by apexkb:\n${keys}" } else { keys }
+}
+
+pub fn format_preview(v: std.json.Value) -> str {
+    let art: std.json.Value = member(v, "ascii")
+    if art.is_str() { plain(art).trim_end().clone() } else { "(OLED not driven by apexkb)" }
+}
+
+pub fn format_profiles(v: std.json.Value) -> str {
+    let names: Vec<str> = names_in(v, "profiles")
+    if names.is_empty() { "no profiles saved" } else { join_words(names, "\n") }
+}
+
+pub fn format_onboard_list(v: std.json.Value) -> str {
+    let lines: Vec<str> = []
+    for s in items(v, "slots") {
+        let error: std.json.Value = member(s, "error")
+        let slot: str = plain_at(s, "slot")
+        if error.is_str() {
+            lines.push("${slot}  (${plain(error)})")
+        } else {
+            let bad: str = if is_true(s, "checksum_ok") { "" } else { "  (checksum mismatch)" }
+            lines.push("${slot}  ${text_at(s, "name", "?")}${bad}")
+        }
+    }
+    join_words(lines, "\n")
+}
+
+priv fn describe_action(a: std.json.Value) -> str {
+    match text_at(a, "type", "") {
+        "default" => "itself",
+        "key" => text_at(a, "key", "?"),
+        "combo" => join_words(names_in(a, "keys"), "+"),
+        "mouse" => "mouse button ${plain_at(a, "button")}",
+        "media" => "media ${text_at(a, "codes", "?")}",
+        "meta" => "META function ${text_at(a, "codes", "?")}",
+        "macro" => "macro (binding ${plain_at(a, "index")})",
+        _ => {
+            let out: str = "function 0x"
+            out.push_hex_u64(number_at(a, "function"), 2)
+            out.push(" ${text_at(a, "codes", "?")}")
+            out
+        },
+    }
+}
+
+priv fn describe_onboard(p: std.json.Value) -> str {
+    let l: std.json.Value = member(p, "lighting")
+    let idle_ms: u64 = number_at(l, "idle_timeout_ms")
+    let idle: str = if idle_ms == 0 { "off" } else { "${idle_ms / 1000} s" }
+    let checksum: str = if is_true(p, "checksum_ok") { "checksum ok" } else { "CHECKSUM MISMATCH" }
+    let macro_bytes: u64 = number_at(p, "macro_bytes")
+    let macros: str = if macro_bytes == 0 { "none" } else { "${macro_bytes} bytes in use" }
+    let out: str = "name: ${text_at(p, "name", "?")}\nschema: ${text_at(p, "schema", "?")} (${checksum})\nmeta key: ${text_at(p, "meta_key", "none")}\n"
+    out.push("lighting: lock keys ${text_at(l, "lock_key_color", "?")}, META keys ${text_at(l, "meta_key_color", "?")}, disabled win key ${text_at(l, "disabled_win_key_color", "?")}, idle timeout ${idle}\nmacros: ${macros}\n")
+    let mappings = items(p, "mappings")
+    if mappings.is_empty() { out.push("mappings: every key types itself") } else { out.push("mappings:") }
+    for m in mappings {
+        out.push("\n  ")
+        out.push_pad_end(text_at(m, "layer", "?"), 5, SPACE)
+        out.push(" ")
+        out.push_pad_end(text_at(m, "key", "?"), 12, SPACE)
+        out.push(" ${describe_action(member(m, "action"))}")
+    }
+    out
+}
+
+/// A decoded slot, with its OLED image drawn if `draw`.
+pub fn format_onboard_slot(v: std.json.Value, draw: bool) -> str {
+    let p: std.json.Value = member(v, "profile")
+    let image: Option<Frame> = Frame.from_base64(text_at(p, "oled", ""))
+    let oled: str = if draw {
+        if image is .Some(f) { "\n${f.to_ascii().trim_end()}" } else { "\n?" }
+    } else {
+        let lit: u64 = 0
+        if image is .Some(f) { for y in 0..HEIGHT { for x in 0..WIDTH { if f.get(x, y) { lit += 1 } } } }
+        if lit == 0 { " blank" } else { " ${lit} pixels lit (--oled to show)" }
+    }
+    "slot ${plain_at(v, "slot")}\n${describe_onboard(p)}\noled:${oled}"
+}
+
+pub fn format_onboard_edit(v: std.json.Value) -> str {
+    let slot: str = plain_at(v, "slot")
+    let head: str = "slot ${slot} ${quoted(text_at(member(v, "after"), "name", "?"))}: ${text_at(v, "change", "?")}"
+    if !is_true(v, "changed") {
+        "${head}\nalready set; nothing to write"
+    } else if is_true(v, "written") {
+        "${head}\nwritten and verified; the keyboard now runs slot ${slot}\nprevious contents saved to ${text_at(v, "backup", "?")}"
+    } else {
+        "${head}\ndry run: nothing was written. Add --write to store it in the keyboard."
+    }
+}
+
+pub fn hex_dump(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len {
+        if i % 16 == 0 {
+            if i > 0 { out.push("\n") }
+            out.push_hex_u64(i, 6)
+            out.push(" ")
+        }
+        out.push(" ")
+        out.push_hex_u64(bytes[i].to_u64(), 2)
+    }
+    out
+}
+
+pub fn format_update(v: std.json.Value) -> str {
+    let current: str = text_at(v, "current", "?")
+    let latest: str = text_at(v, "latest", "?")
+    if is_true(v, "updated") {
+        let next: str = if is_true(v, "service_restarted") { "restarted apexkb.service" } else { "restart the daemon if it is running to use the new version" }
+        "updated apexkb ${current} -> ${latest} (${text_at(v, "path", "?")})\n${next}"
+    } else if is_true(v, "update_available") {
+        "apexkb ${latest} is available (this is ${current}); run `apexkb update`"
+    } else {
+        "apexkb ${current} is up to date (latest release: ${latest})"
+    }
+}
+
+test "hex dumps" {
+    let bytes: Vec<u8> = []
+    for i in 0..17 { bytes.push(i.to_u8()) }
+    assert hex_dump(bytes) == "000000  00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f\n000010  10"
+    assert hex_dump([]) == ""
+}

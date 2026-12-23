@@ -1,0 +1,205 @@
+namespace apexkb_blood
+
+// Key presses read from the keyboard's own HID interfaces, for reactive lighting.
+//
+// hidraw hands a copy of every input report to each open handle while the kernel keeps handling
+// typing, so reading here grabs nothing. Two interfaces carry key state, both without report IDs:
+//
+// - interface 0, the boot keyboard: 8 bytes, a modifier bitmap (usages `0xE0`-`0xE7`), a reserved
+//   byte and 6 key slots;
+// - interface 2, N-key rollover: 32 bytes, one bit per usage `0x00`-`0xFF`, least significant bit
+//   first.
+//
+// The key state is the union of both, so a key reported on either one counts once. LED codes are
+// HID usages, so a usage maps to the LED code with the same value.
+
+/// USB interface of the 6-key-rollover boot keyboard.
+priv const BOOT_INTERFACE: u8 = 0
+/// USB interface of the N-key-rollover bitmap keyboard.
+priv const NKRO_INTERFACE: u8 = 2
+priv const BOOT_LEN: u64 = 8
+priv const NKRO_LEN: u64 = 32
+/// Usage a boot report repeats in every slot when too many keys are held.
+priv const ERROR_ROLLOVER: u8 = 0x01
+/// Usages `0x00`-`0x03` are status codes, not keys.
+priv const FIRST_KEY: u8 = 0x04
+
+/// A set of HID keyboard usages, one bit each.
+@derive(Copy, Eq, Show)
+pub struct KeySet { bits: [u64; 4] }
+
+pub fn KeySet.new() -> KeySet { KeySet { bits: [0, 0, 0, 0] } }
+
+pub fn KeySet.insert(mut s: KeySet, usage: u8) {
+    if usage < FIRST_KEY { return }
+    let i: u64 = usage.to_u64() / 64
+    s.bits[i] = s.bits[i] | (1u64 << (usage.to_u64() % 64))
+}
+
+pub fn KeySet.contains(s: KeySet, usage: u8) -> bool {
+    (s.bits[usage.to_u64() / 64] & (1u64 << (usage.to_u64() % 64))) != 0
+}
+
+pub fn KeySet.union(a: KeySet, b: KeySet) -> KeySet {
+    let out = a
+    for i in 0..4u64 { out.bits[i] = out.bits[i] | b.bits[i] }
+    out
+}
+
+/// Keys held according to a boot keyboard report. `.None` for a report that
+/// is too short, or a rollover error that says nothing about which keys are
+/// held.
+pub fn parse_boot(report: [u8]) -> Option<KeySet> {
+    if report.len < BOOT_LEN { return .None }
+    let set = KeySet.new()
+    for bit in 0..8u8 {
+        if (report[0] & (1u8 << bit)) != 0 { set.insert(0xE0 + bit) }
+    }
+    for i in 2..BOOT_LEN {
+        if report[i] == ERROR_ROLLOVER { return .None }
+        set.insert(report[i])
+    }
+    .Some(set)
+}
+
+/// Keys held according to an N-key rollover bitmap report.
+pub fn parse_nkro(report: [u8]) -> Option<KeySet> {
+    if report.len < NKRO_LEN { return .None }
+    let set = KeySet.new()
+    for i in 0..NKRO_LEN * 8 {
+        if (report[i / 8] & (1u8 << (i % 8).to_u8())) != 0 { set.insert(i.to_u8()) }
+    }
+    .Some(set)
+}
+
+/// A key that went down or came up.
+@derive(Copy, Eq, Show)
+pub struct KeyEvent { key: u8, down: bool }
+
+/// The events that turn `old` into `new`, releases first.
+pub fn key_events(old: KeySet, new: KeySet) -> Vec<KeyEvent> {
+    let out: Vec<KeyEvent> = []
+    for u in 0..256u64 {
+        if old.contains(u.to_u8()) && !new.contains(u.to_u8()) { out.push(KeyEvent { key: u.to_u8(), down: false }) }
+    }
+    for u in 0..256u64 {
+        if new.contains(u.to_u8()) && !old.contains(u.to_u8()) { out.push(KeyEvent { key: u.to_u8(), down: true }) }
+    }
+    out
+}
+
+/// The key input interfaces of one keyboard, opened read-only. A board has
+/// one or both.
+pub linear struct KeyInput {
+    /// The control interface this input belongs to.
+    control: str,
+    boot: Option<std.os.Fd>,
+    nkro: Option<std.os.Fd>,
+    boot_held: KeySet,
+    nkro_held: KeySet,
+    poller: std.sys.Poller,
+}
+
+priv const BOOT_TOKEN: u64 = 0
+priv const NKRO_TOKEN: u64 = 1
+
+/// Open the input interfaces of the keyboard whose control interface is
+/// `control` (a `/dev/hidrawN` path).
+pub fn KeyInput.open(control: str) -> KeyInput needs { std.os.Libc, std.sys.Fs, std.sys.Poll } fails { IoFault } {
+    let all = try { hid_devices()? } catch { e => fail IoFault { why: "${e}" } }
+    let usb: str = ""
+    for h in all { if h.path == control { usb = h.usb_device.clone() } }
+    if usb.len == 0 { fail IoFault { why: "${control} is not a USB keyboard" } }
+    let poller = try { std.sys.Poll.open()? } catch { e => fail IoFault { why: "${e}" } }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let boot = open_input(all, usb, BOOT_INTERFACE, mut poller, BOOT_TOKEN)?
+    errdefer { close_input(move boot) }
+    let nkro = open_input(all, usb, NKRO_INTERFACE, mut poller, NKRO_TOKEN)?
+    errdefer { close_input(move nkro) }
+    if boot is .None && nkro is .None { fail IoFault { why: "the keyboard has no key input interface" } }
+    KeyInput { control: control.clone(), boot: move boot, nkro: move nkro, boot_held: KeySet.new(), nkro_held: KeySet.new(), poller: move poller }
+}
+
+/// Open the interface `number` of the keyboard at `usb`, if it has one, and
+/// have `poller` watch it.
+priv fn open_input(all: Vec<HidInfo>, usb: str, number: u8, mut poller: std.sys.Poller, token: u64) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Poll } fails { IoFault } {
+    for h in all {
+        if h.usb_device != usb || h.interface != .Some(number) { continue }
+        let fd = try { hid_open(h.path, false)? } catch { e => fail errno_fault(e) }
+        errdefer { let _ = try std.os.close(move fd) }
+        try { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))? } catch {
+            e => fail IoFault { why: "${e}" }
+        }
+        return .Some(move fd)
+    }
+    .None
+}
+
+priv fn close_input(move fd: Option<std.os.Fd>) needs { std.os.Libc } {
+    if move fd is .Some(open) { let _ = try std.os.close(move open) }
+}
+
+pub fn KeyInput.close(move input: KeyInput) needs { std.os.Libc, std.sys.Poll } {
+    let KeyInput { boot, nkro, poller, .. } = move input
+    std.sys.Poll.close(mut poller) ?? ()
+    close_input(move boot)
+    close_input(move nkro)
+}
+
+/// The keys one waiting report holds, or `.None` if it says nothing.
+priv fn read_held(fd: std.os.Fd, nkro: bool) -> Option<KeySet> needs { std.os.Libc } fails { IoFault } {
+    let buf: [u8; 64] = [0; 64]
+    let .Some(n) = hid_read(fd, mut buf, 0)? else { return .None }
+    if nkro { parse_nkro(buf[0..n]) } else { parse_boot(buf[0..n]) }
+}
+
+/// Wait up to `timeout_ms` for input reports and return the presses and
+/// releases they contain. An error means the keyboard is gone.
+pub fn KeyInput.read(mut input: KeyInput, timeout_ms: u64) -> Vec<KeyEvent> needs { std.os.Libc, std.sys.Poll } fails { IoFault } {
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = try { std.sys.Poll.wait(mut input.poller, mut ready, .Some(timeout_ms * 1_000_000))? } catch { e => fail IoFault { why: "${e}" } }
+    let before = input.boot_held.union(input.nkro_held)
+    for e in ready {
+        if e.error || e.hangup { fail IoFault { why: "keyboard input closed" } }
+        if e.token.raw == BOOT_TOKEN {
+            if input.boot is .Some(fd) {
+                if read_held(fd, false)? is .Some(held) { input.boot_held = held }
+            }
+        } else if input.nkro is .Some(fd) {
+            if read_held(fd, true)? is .Some(held) { input.nkro_held = held }
+        }
+    }
+    key_events(before, input.boot_held.union(input.nkro_held))
+}
+
+test "boot report" {
+    // Left shift + right alt, then A and Backspace.
+    let .Some(set) = parse_boot([0x42, 0, 0x04, 0x2A, 0, 0, 0, 0]) else { assert false; return }
+    let held = key_events(KeySet.new(), set)
+    assert held.len() == 4
+    assert held[0].key == 0x04 && held[1].key == 0x2A && held[2].key == 0xE1 && held[3].key == 0xE6
+    assert parse_boot([0, 0, 1, 1, 1, 1, 1, 1]) is .None
+    assert parse_boot([0, 0, 4]) is .None
+}
+
+test "nkro report" {
+    let r = zeros(32)
+    r[0] = 0x13 // usage 0x04, and two status usages that are not keys
+    r[28] = 0x20 // usage 0xE5
+    let .Some(set) = parse_nkro(r.view_of()) else { assert false; return }
+    let held = key_events(KeySet.new(), set)
+    assert held.len() == 2
+    assert held[0].key == 0x04 && held[1].key == 0xE5
+}
+
+test "key events report changes" {
+    let .Some(a) = parse_boot([0, 0, 0x04, 0x05, 0, 0, 0, 0]) else { assert false; return }
+    let .Some(b) = parse_boot([0, 0, 0x05, 0x06, 0, 0, 0, 0]) else { assert false; return }
+    let ev = key_events(a, b)
+    assert ev.len() == 2
+    assert ev[0] == KeyEvent { key: 0x04, down: false }
+    assert ev[1] == KeyEvent { key: 0x06, down: true }
+    let more = key_events(a, a.union(b))
+    assert more.len() == 1
+    assert more[0] == KeyEvent { key: 0x06, down: true }
+}

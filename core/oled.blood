@@ -1,0 +1,454 @@
+namespace apexkb_blood
+
+// 128x40 monochrome OLED frames: drawing, text layout and image conversion.
+
+pub const WIDTH: u64 = 128
+pub const HEIGHT: u64 = 40
+pub const FRAME_BYTES: u64 = 640
+
+/// One OLED frame, row-major, 1 bit per pixel, most significant bit leftmost.
+@derive(Eq)
+pub struct Frame { bits: [u8; 640] }
+
+pub fn Frame.new() -> Frame { Frame { bits: [0; 640] } }
+
+pub fn Frame.from_bytes(bytes: [u8]) -> Option<Frame> {
+    if bytes.len != FRAME_BYTES { return .None }
+    let f = Frame.new()
+    for i in 0..FRAME_BYTES { f.bits[i] = bytes[i] }
+    .Some(f)
+}
+
+pub fn Frame.get(f: Frame, x: u64, y: u64) -> bool {
+    if x >= WIDTH || y >= HEIGHT { return false }
+    let i: u64 = y * WIDTH + x
+    (f.bits[i / 8] & (0x80u8 >> (i % 8).to_u8())) != 0
+}
+
+/// Set one pixel. Pixels outside the frame are ignored.
+pub fn Frame.set(mut f: Frame, x: u64, y: u64, on: bool) {
+    if x >= WIDTH || y >= HEIGHT { return }
+    let i: u64 = y * WIDTH + x
+    let mask: u8 = 0x80u8 >> (i % 8).to_u8()
+    if on { f.bits[i / 8] = f.bits[i / 8] | mask } else { f.bits[i / 8] = f.bits[i / 8] & (0xFF ^ mask) }
+}
+
+pub fn Frame.invert(mut f: Frame) {
+    for i in 0..FRAME_BYTES { f.bits[i] = f.bits[i] ^ 0xFF }
+}
+
+/// Turn on every pixel of a filled box.
+pub fn Frame.fill(mut f: Frame, x: u64, y: u64, w: u64, h: u64) {
+    for dy in 0..h { for dx in 0..w { f.set(x + dx, y + dy, true) } }
+}
+
+/// Draw a 1 pixel outline just inside the box.
+pub fn Frame.outline(mut f: Frame, x: u64, y: u64, w: u64, h: u64) {
+    f.fill(x, y, w, 1)
+    f.fill(x, y + h - 1, w, 1)
+    f.fill(x, y, 1, h)
+    f.fill(x + w - 1, y, 1, h)
+}
+
+/// Render the frame as ASCII art (`#` on, `.` off), handy for previews.
+pub fn Frame.to_ascii(f: Frame) -> str {
+    let s: str = std.text.with_capacity((WIDTH + 1) * HEIGHT)
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH { s.push(if f.get(x, y) { "#" } else { "." }) }
+        s.push("\n")
+    }
+    s
+}
+
+pub fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+/// The frame as base64, the way it is saved in JSON.
+pub fn Frame.to_base64(f: Frame) -> str { base64(f.bits) }
+
+pub fn Frame.from_base64(s: str) -> Option<Frame> {
+    let bytes = try { std.enc.base64_decode_vec(s, .Standard)? } catch { std.Malformed { .. } => return .None }
+    Frame.from_bytes(bytes.view_of())
+}
+
+// Text
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+pub fn Align.name(a: Align) -> str {
+    match a { .Left => "left", .Center => "center", .Right => "right" }
+}
+
+pub fn Align.parse(s: str) -> Option<Align> {
+    match s { "left" => .Some(.Left), "center" => .Some(.Center), "right" => .Some(.Right), _ => .None }
+}
+
+/// Where text goes, in pixels.
+@derive(Copy)
+pub struct Area { x: i64, y: i64, w: u64, h: u64 }
+
+/// Word-wrap `text` to at most `cols` columns. Explicit newlines are kept and
+/// words longer than a line are hard-split.
+pub fn wrap_text(text: str, cols: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for para in text.split("\n") {
+        let line: str = ""
+        for whole in para.split_whitespace() {
+            let word: str = whole.clone()
+            while word.char_count() > cols {
+                if line.len > 0 {
+                    lines.push(line.clone())
+                    line = ""
+                }
+                let head: str = ""
+                let rest: str = ""
+                let n: u64 = 0
+                for c in word.chars() {
+                    if n < cols { head.push_scalar(c) } else { rest.push_scalar(c) }
+                    n += 1
+                }
+                lines.push(move head)
+                word = rest
+            }
+            let needed: u64 = if line.len == 0 { word.len } else { line.len + 1 + word.len }
+            if needed > cols {
+                lines.push(line.clone())
+                line = ""
+            }
+            if line.len > 0 { line.push(" ") }
+            line.push(word)
+        }
+        lines.push(move line)
+    }
+    lines
+}
+
+/// Draw one glyph with its top left corner at `(x, y)`. Characters the font
+/// lacks show as `?`.
+priv fn draw_glyph(mut f: Frame, font: Font, c: u32, x: i64, y: i64) {
+    let g: u64 = if c >= 32 && c < 128 { (c - 32).to_u64() } else { 31 }
+    let stride: u64 = font.w * 2
+    for dy in 0..font.h {
+        let row: u64 = font.at + (g / 16 * font.h + dy) * stride
+        for dx in 0..font.w {
+            let bit: u64 = g % 16 * font.w + dx
+            if (FONT_BITS[row + bit / 8] & (0x80u8 >> (bit % 8).to_u8())) == 0 { continue }
+            let px: i64 = x + dx.to_i64()
+            let py: i64 = y + dy.to_i64()
+            if px >= 0 && py >= 0 { f.set(px.to_u64(), py.to_u64(), true) }
+        }
+    }
+}
+
+/// Draw `text` into `frame` inside `area`, picking the largest font at which
+/// the wrapped text fits. Lines that still do not fit at the smallest font
+/// are cut off.
+pub fn draw_text(mut frame: Frame, text: str, align: Align, area: Area) {
+    let font: Font = FONTS[FONTS.len - 1]
+    let lines: Vec<str> = []
+    let fits: bool = false
+    for f in FONTS {
+        lines = wrap_text(text, std.num.max(area.w / f.w, 1u64))
+        if lines.len() * f.h <= area.h {
+            font = f
+            fits = true
+            break
+        }
+    }
+    if !fits { lines.truncate(std.num.max(area.h / font.h, 1u64)) }
+    let lh: i64 = font.h.to_i64()
+    let top: i64 = area.y + (area.h.to_i64() - lines.len().to_i64() * lh) / 2
+    for i in 0..lines.len() {
+        let w: i64 = (lines[i].char_count() * font.w).to_i64()
+        let x: i64 = match align {
+            .Left => area.x,
+            .Center => area.x + (area.w.to_i64() - w) / 2,
+            .Right => area.x + area.w.to_i64() - w,
+        }
+        for c in lines[i].chars() {
+            draw_glyph(mut frame, font, c, x, top + i.to_i64() * lh)
+            x += font.w.to_i64()
+        }
+    }
+}
+
+/// A frame with `text` laid out over the whole screen.
+pub fn Frame.text(text: str, align: Align) -> Frame {
+    let f = Frame.new()
+    draw_text(mut f, text, align, Area { x: 0, y: 0, w: WIDTH, h: HEIGHT })
+    f
+}
+
+// Images
+
+@derive(Copy, Eq, Show)
+pub enum Fit {
+    /// Scale to fit inside the screen, keeping aspect ratio.
+    Contain,
+    /// Scale to cover the screen, cropping the overflow.
+    Cover,
+    /// Stretch to exactly 128x40.
+    Stretch,
+}
+
+pub fn Fit.parse(s: str) -> Option<Fit> {
+    match s { "contain" => .Some(.Contain), "cover" => .Some(.Cover), "stretch" => .Some(.Stretch), _ => .None }
+}
+
+@derive(Copy)
+pub struct ImageOptions {
+    fit: Fit = .Contain,
+    /// Floyd-Steinberg dithering; otherwise a plain threshold.
+    dither: bool = true,
+    /// Luma threshold (0-255) used when not dithering.
+    threshold: u8 = 128,
+    invert: bool = false,
+}
+
+/// One frame of a (possibly animated) image.
+pub struct AnimFrame { frame: Frame, delay_ms: u32 }
+
+/// An image that could not be turned into frames, and why.
+pub struct BadImage { why: str }
+
+priv fn image_problem(e: image.Error) -> BadImage {
+    let why: str = match e {
+        .Malformed => "the file is damaged",
+        .Unsupported => "this kind of image is not supported",
+        .PixelLimit { w, h } => "${w}x${h} pixels is too large",
+    }
+    BadImage { why: "could not decode image: ${why}" }
+}
+
+/// Decode an image (PNG, JPEG, BMP, or animated GIF) into OLED frames.
+pub fn image_frames(bytes: [u8], opts: ImageOptions) -> Vec<AnimFrame> fails { BadImage } {
+    let caps = image.Caps.default()
+    let .Some(head) = image.probe(bytes, caps) else {
+        fail BadImage { why: "could not decode image: not a readable PNG, JPEG, BMP or GIF" }
+    }
+    let frames: Vec<AnimFrame> = []
+    if head.format is .Gif {
+        let reader = try { image.gif_open(bytes, caps)? } catch { e => fail image_problem(e) }
+        loop {
+            let next = try { image.gif_next(bytes, mut reader)? } catch { e => fail image_problem(e) }
+            let .Some(g) = next else { break }
+            frames.push(AnimFrame {
+                frame: convert_image(reader.frame.pixels.view_of(), reader.frame.w.to_u64(), reader.frame.h.to_u64(), opts),
+                delay_ms: std.num.max(g.delay_ms, 20u32),
+            })
+        }
+    } else {
+        let img = try { image.decode(bytes, caps)? } catch { e => fail image_problem(e) }
+        frames.push(AnimFrame { frame: convert_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), opts), delay_ms: 0 })
+    }
+    if frames.len() == 0 { fail BadImage { why: "image has no frames" } }
+    frames
+}
+
+/// The input pixels one output pixel covers, and how much each counts.
+priv struct Weights { left: u64, w: Vec<f32> }
+
+/// Triangle filter weights for resizing `from` pixels to `to`, output pixel
+/// `at`. Follows the `image` crate step by step so results match its bytes.
+priv fn triangle_weights(from: u64, to: u64, at: u64) -> Weights {
+    let ratio: f32 = from.to_f32() / to.to_f32()
+    let support: f32 = if ratio < 1.0 { 1.0 } else { ratio }
+    let center: f32 = (at.to_f32() + 0.5) * ratio
+    let left: i64 = std.num.clamp(std.f32.floor(center - support).to_i64(), 0i64, from.to_i64() - 1)
+    let right: i64 = std.num.clamp(std.f32.ceil(center + support).to_i64(), left + 1, from.to_i64())
+    let w: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in left..right {
+        let d: f32 = std.f32.abs((i.to_f32() - (center - 0.5)) / support)
+        let v: f32 = if d < 1.0 { 1.0 - d } else { 0.0 }
+        w.push(v)
+        sum += v
+    }
+    for i in 0..w.len() { w[i] = w[i] / sum }
+    Weights { left: left.to_u64(), w }
+}
+
+/// How much red, green and blue add to the brightness of an sRGB color.
+priv const SRGB_LUMA: [f32; 3] = [0.21264781, 0.71517915, 0.07217304]
+
+/// An sRGB color's brightness as a byte.
+priv fn luma_byte(r: u8, g: u8, b: u8) -> u8 {
+    let y: f32 = 0.0
+    y += r.to_f32() * (1.0 / 255.0) * SRGB_LUMA[0]
+    y += g.to_f32() * (1.0 / 255.0) * SRGB_LUMA[1]
+    y += b.to_f32() * (1.0 / 255.0) * SRGB_LUMA[2]
+    std.f32.round(y * 255.0).to_u8()
+}
+
+/// Add `row`, times `k`, to `sums`.
+priv fn add_row(mut sums: [f32], row: [u8], k: f32) {
+    for i in 0..std.num.min(sums.len, row.len) { sums[i] += row[i].to_f32() * k }
+}
+
+/// Copy a row of RGBA pixels into `out` with transparency counted as black.
+priv fn flatten_row(mut out: [u8], row: [u8]) {
+    for i in 0..row.len / 4 {
+        let a: u32 = row[i * 4 + 3].to_u32()
+        for c in 0..3u64 { out[i * 4 + c] = (row[i * 4 + c].to_u32() * a / 255).to_u8() }
+    }
+}
+
+priv fn is_opaque(rgba: [u8]) -> bool {
+    for i in 0..rgba.len / 4 { if rgba[i * 4 + 3] != 255 { return false } }
+    true
+}
+
+/// Resize an RGBA image, flattened onto black, to `nw` x `nh` luma bytes.
+///
+/// Shrinks the height and then the width, one output row at a time, so a large
+/// photo needs no second copy of itself.
+priv fn resize_luma(rgba: [u8], w: u64, h: u64, nw: u64, nh: u64) -> Vec<u8> {
+    let stride: u64 = w * 4
+    let opaque: bool = is_opaque(rgba)
+    let flat: Vec<u8> = zeros(stride)
+    let sums: Vec<f32> = Vec.with_capacity(stride)
+    for _ in 0..stride { sums.push(0.0) }
+    let across: Vec<Weights> = [triangle_weights(w, nw, x) for x in 0..nw]
+    let luma: Vec<u8> = Vec.with_capacity(nw * nh)
+    for y in 0..nh {
+        if nw == w && nh == h {
+            flatten_row(mut flat, rgba[y * stride..(y + 1) * stride])
+            for x in 0..w { luma.push(luma_byte(flat[x * 4], flat[x * 4 + 1], flat[x * 4 + 2])) }
+            continue
+        }
+        for i in 0..stride { sums[i] = 0.0 }
+        let down = triangle_weights(h, nh, y)
+        for i in 0..down.w.len() {
+            let row = rgba[(down.left + i) * stride..(down.left + i + 1) * stride]
+            if opaque { add_row(mut sums, row, down.w[i]) } else {
+                flatten_row(mut flat, row)
+                add_row(mut sums, flat, down.w[i])
+            }
+        }
+        for x in 0..nw {
+            let k: view Weights = across[x]
+            let t: [f32; 3] = [0.0, 0.0, 0.0]
+            for i in 0..k.w.len() {
+                let at: u64 = (k.left + i) * 4
+                for c in 0..3u64 { t[c] += sums[at + c] * k.w[i] }
+            }
+            let px: [u8; 3] = [0, 0, 0]
+            for c in 0..3u64 { px[c] = std.f32.round(std.f32.clamp(t[c], 0.0, 255.0)).to_u8() }
+            luma.push(luma_byte(px[0], px[1], px[2]))
+        }
+    }
+    luma
+}
+
+/// `w` x `h` scaled to fit the screen, or to cover it.
+priv fn scaled_size(w: u64, h: u64, cover: bool) -> (u64, u64) {
+    let wr: f64 = WIDTH.to_f64() / w.to_f64()
+    let hr: f64 = HEIGHT.to_f64() / h.to_f64()
+    let r: f64 = if cover { std.f64.max(wr, hr) } else { std.f64.min(wr, hr) }
+    let nw: u64 = std.f64.round(w.to_f64() * r).to_u64()
+    let nh: u64 = std.f64.round(h.to_f64() * r).to_u64()
+    (std.num.max(nw, 1u64), std.num.max(nh, 1u64))
+}
+
+priv fn convert_image(rgba: [u8], w: u64, h: u64, opts: ImageOptions) -> Frame {
+    let (nw, nh) = if opts.fit == .Stretch { (WIDTH, HEIGHT) } else { scaled_size(w, h, opts.fit == .Cover) }
+    let luma = resize_luma(rgba, w, h, nw, nh)
+    // Center the scaled image on the screen: bars around a contained one,
+    // the overflow cut off a covering one.
+    let canvas: Vec<u8> = zeros(WIDTH * HEIGHT)
+    let sx: u64 = if nw > WIDTH { (nw - WIDTH) / 2 } else { 0 }
+    let sy: u64 = if nh > HEIGHT { (nh - HEIGHT) / 2 } else { 0 }
+    let dx: u64 = if nw < WIDTH { (WIDTH - nw) / 2 } else { 0 }
+    let dy: u64 = if nh < HEIGHT { (HEIGHT - nh) / 2 } else { 0 }
+    for y in 0..std.num.min(nh, HEIGHT) {
+        for x in 0..std.num.min(nw, WIDTH) { canvas[(y + dy) * WIDTH + x + dx] = luma[(y + sy) * nw + x + sx] }
+    }
+    let frame = if opts.dither { dither(canvas.view_of()) } else { threshold(canvas.view_of(), opts.threshold) }
+    if opts.invert { frame.invert() }
+    frame
+}
+
+priv fn threshold(luma: [u8], at: u8) -> Frame {
+    let f = Frame.new()
+    for i in 0..luma.len { f.set(i % WIDTH, i / WIDTH, luma[i] >= at) }
+    f
+}
+
+/// Floyd-Steinberg dithering.
+priv fn dither(luma: [u8]) -> Frame {
+    let f = Frame.new()
+    let err: Vec<f32> = Vec.with_capacity(luma.len)
+    for p in luma { err.push(p.to_f32()) }
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let i: u64 = y * WIDTH + x
+            let on: bool = err[i] >= 128.0
+            f.set(x, y, on)
+            let e: f32 = if on { err[i] - 255.0 } else { err[i] }
+            if x + 1 < WIDTH { err[i + 1] += e * 0.4375 }
+            if y + 1 < HEIGHT {
+                if x > 0 { err[i + WIDTH - 1] += e * 0.1875 }
+                err[i + WIDTH] += e * 0.3125
+                if x + 1 < WIDTH { err[i + WIDTH + 1] += e * 0.0625 }
+            }
+        }
+    }
+    f
+}
+
+test "frame pixel bits" {
+    let f = Frame.new()
+    f.set(9, 0, true)
+    assert f.bits[1] == 0x40
+    assert f.get(9, 0)
+    f.set(9, 0, false)
+    assert !f.get(9, 0)
+    f.set(500, 500, true)
+    assert f == Frame.new()
+}
+
+test "wraps words" {
+    let a = wrap_text("hello brave new world", 11)
+    assert a.len() == 2 && a[0] == "hello brave" && a[1] == "new world"
+    let b = wrap_text("abcdefgh", 3)
+    assert b.len() == 3 && b[0] == "abc" && b[1] == "def" && b[2] == "gh"
+    let c = wrap_text("a\nb", 10)
+    assert c.len() == 2 && c[0] == "a" && c[1] == "b"
+}
+
+test "text draws in a big font" {
+    let f = Frame.text("Hi", .Center)
+    let rows: u64 = 0
+    for y in 0..HEIGHT {
+        let lit: bool = false
+        for x in 0..WIDTH { if f.get(x, y) { lit = true } }
+        if lit { rows += 1 }
+    }
+    assert rows >= 12
+}
+
+test "frame base64 roundtrip" {
+    let f = Frame.text("x", .Left)
+    let .Some(back) = Frame.from_base64(f.to_base64()) else { assert false; return }
+    assert back == f
+    assert Frame.from_base64("AAAA") is .None
+    assert Frame.from_base64("%") is .None
+}
+
+test "png converts" {
+    let px: Vec<u8> = []
+    for _ in 0..80u64 {
+        for x in 0..256u64 {
+            let v: u8 = if x < 128 { 255 } else { 0 }
+            px.push(v)
+            px.push(v)
+            px.push(v)
+            px.push(255)
+        }
+    }
+    let png = image.png_encode(image.Image { w: 256, h: 80, pixels: px })?
+    let frames = image_frames(png.view_of(), ImageOptions { dither: false })?
+    assert frames.len() == 1
+    assert frames[0].frame.get(10, 20)
+    assert !frames[0].frame.get(100, 20)
+}

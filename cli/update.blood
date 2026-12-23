@@ -1,0 +1,131 @@
+namespace apexkb_blood
+
+// Self-update from GitHub releases.
+//
+// Every merge to main publishes a release `vX.Y.N` with a Linux binary named
+// `apexkb-<arch>-linux` and its `.sha256`. Updating downloads that binary,
+// checks the hash and renames it over the old file, which is safe while the
+// old binary (or the daemon) is running. `curl` does the downloading.
+//
+// The newest release is the highest version, not GitHub's "Latest" flag:
+// release runs can finish out of order, so the flag may lag behind.
+
+priv const REPO: str = "estridell/apexkb-blood"
+priv const SERVICE: str = "apexkb.service"
+
+pub bundle UpdateIo = { std.sys.Process, std.sys.Fs, std.os.Libc }
+
+priv struct Release { version: semver.Version, tag: str, page: str, assets: Vec<(str, str)> }
+
+priv fn asset_name() -> str { "apexkb-${if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }}-linux" }
+
+/// Save `url` to the file `to`.
+priv fn download(url: str, to: str) needs { UpdateIo } fails { Failed } {
+    let c = std.sys.command("curl")
+    c.args = ["-fsSL", "--proto", "=https", "--max-time", "300", "-A", "apexkb/${VERSION}", "-H", "Accept: application/vnd.github+json", "-o", to.clone(), "--", url.clone()]
+    let out = try { std.sys.Process.run_status(c)? } catch {
+        e => fail failed("running curl, which updates need: ${e}")
+    }
+    if out.status != .Code(0) { fail failed("GET ${url}: ${out.stderr.trim()}") }
+}
+
+/// The highest published version in GitHub's list of releases.
+priv fn newest(releases: Vec<std.json.Value>) -> Option<Release> {
+    let best: Option<Release> = .None
+    for r in releases {
+        let tag: str = text_at(r, "tag_name", "")
+        if is_true(r, "prerelease") || is_true(r, "draft") || !tag.starts_with("v") { continue }
+        let version = semver.Version.parse(tag[1..tag.len].clone()) ?? continue
+        if best is .Some(b) && version.cmp_precedence(b.version) is .Less | .Equal { continue }
+        let assets: Vec<(str, str)> = []
+        for a in items(r, "assets") { assets.push((text_at(a, "name", ""), text_at(a, "browser_download_url", ""))) }
+        best = .Some(Release { version, tag, page: text_at(r, "html_url", ""), assets })
+    }
+    best
+}
+
+priv fn Release.url(r: Release, name: str) -> str fails { Failed } {
+    for (n, url) in r.assets { if n == name { return url.clone() } }
+    fail failed("release ${r.tag} has no ${name} asset")
+}
+
+/// Check the latest release and, unless `check_only`, install it over the
+/// running binary and restart the user service if it is active.
+pub fn update(check_only: bool, force: bool) -> std.json.Value needs { UpdateIo } fails { Failed } {
+    let exe: str = try { std.sys.Process.self_path()? } catch { e => fail failed("locating the running binary: ${e}") }
+    let dir: str = try { make_temp_dir()? } catch { e => fail failed("making a temporary directory: ${e}") }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    // Listed newest first, so the highest version is on the first page.
+    download("https://api.github.com/repos/${REPO}/releases?per_page=100", "${dir}/releases")?
+    let text: str = std.sys.Fs.read_text("${dir}/releases") ?? fail failed("reading the release list")
+    let list = std.json.Value.parse(text) ?? fail failed("parsing the release list")
+    let r = newest(items(jobj([("all", list)]), "all")) ?? fail failed("${REPO} has no published releases yet")
+    let current = semver.Version.parse(VERSION) ?? fail failed("parsing this build's version")
+    let available: bool = r.version.cmp_precedence(current) is .Greater
+    let report: Vec<(str, std.json.Value)> = [
+        ("current", jstr(VERSION)),
+        ("latest", jstr(r.version.to_str())),
+        ("update_available", jbool(available)),
+        ("release_url", jstr(r.page)),
+    ]
+    if check_only || !(available || force) {
+        report.push(("updated", jbool(false)))
+        return jobj(move report)
+    }
+
+    let name: str = asset_name()
+    let bin_url: str = r.url(name)?
+    download(r.url("${name}.sha256")?, "${dir}/sum")?
+    download(bin_url, "${dir}/bin")?
+    let sum: str = lower_ascii(std.sys.Fs.read_text("${dir}/sum") ?? "")
+    let expected: str = sum[0..sum.find(" ") ?? sum.trim_end().len].clone()
+    if expected.len != 64 { fail failed("release ${r.tag} has a malformed checksum file") }
+    let bytes = std.sys.Fs.read("${dir}/bin") ?? fail failed("reading the downloaded binary")
+    let actual: str = hex(std.crypto.sha256(bytes))
+    if actual != expected { fail failed("checksum mismatch for ${name}: expected ${expected}, got ${actual}") }
+    // This keeps the old file's permissions.
+    try { std.os.save_atomic(exe, bytes)? } catch {
+        e => {
+            let hint: str = if e.code == std.os.EACCES { " (install apexkb somewhere you can write, like ~/.local/bin, or run with sudo)" } else { "" }
+            fail failed("replacing ${exe}: ${e.message()}${hint}")
+        }
+    }
+    report.push(("updated", jbool(true)))
+    report.push(("path", jstr(exe)))
+    report.push(("service_restarted", jbool(systemctl(["is-active", "--quiet", SERVICE]) && systemctl(["restart", SERVICE]))))
+    jobj(move report)
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes { out.push_hex_u64(b.to_u64(), 2) }
+    out
+}
+
+/// A new directory that only this user can enter.
+priv fn make_temp_dir() -> str needs { UpdateIo } fails { std.sys.IoError } {
+    let dir: str = "/tmp/apexkb-update-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn systemctl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("systemctl")
+    c.args.push("--user")
+    for a in args { c.args.push(a.clone()) }
+    try { std.sys.Process.run_status(c)?.status == .Code(0) } catch { _ => false }
+}
+
+test "newest release" {
+    let list = std.json.Value.parse(r##"{"all": [
+        {"tag_name": "v0.1.9", "prerelease": false, "html_url": "a", "assets": []},
+        {"tag_name": "v0.1.10", "prerelease": false, "html_url": "b", "assets": [{"name": "x", "browser_download_url": "u"}]},
+        {"tag_name": "v9.0.0", "prerelease": true},
+        {"tag_name": "nightly", "prerelease": false}
+    ]}"##)?
+    let r = newest(items(list, "all")) ?? fail failed("none")
+    assert r.tag == "v0.1.10" && r.page == "b" && r.url("x")? == "u"
+    assert try { let _ = r.url("y")?; false } catch { Failed { .. } => true }
+    assert newest([]) is .None
+}

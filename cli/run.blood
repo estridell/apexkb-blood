@@ -1,0 +1,265 @@
+namespace apexkb_blood
+
+// Running a parsed command: turning it into a request to the daemon, and
+// the reply into text.
+
+/// A reply, and how to print it for people.
+priv struct Reply { value: std.json.Value, text: str }
+
+pub bundle CliIo = { ClientIo, UpdateIo }
+
+/// A connection target for the commands below.
+priv struct Daemon { socket: str }
+
+priv fn Daemon.get(d: Daemon, path: str) -> std.json.Value needs { ClientIo } fails { Failed } { request(d.socket, "GET", path, .Empty)? }
+priv fn Daemon.post(d: Daemon, path: str, move body: Vec<(str, std.json.Value)>) -> std.json.Value needs { ClientIo } fails { Failed } {
+    request(d.socket, "POST", path, .Json { value: jobj(move body) })?
+}
+
+priv fn reading(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail failed("reading ${path}: ${kind}") }
+}
+
+priv fn writing(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.write(path, bytes)? } catch { std.sys.IoError { kind, .. } => fail failed("writing ${path}: ${kind}") }
+}
+
+/// The raw onboard bytes in a reply.
+priv fn raw_bytes(v: std.json.Value) -> Vec<u8> fails { Failed } {
+    std.enc.base64_decode_vec(text_at(v, "bytes", ""), .Standard) ?? fail failed("the daemon sent malformed data")
+}
+
+/// The options given among `names`, as JSON members with `_` for `-`.
+/// Numbers go unquoted.
+priv fn Parsed.members(p: Parsed, names: Vec<str>, numbers: Vec<str>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for n in names { if p.get(n) is .Some(v) { out.push((n.clone(), jstr(v))) } }
+    for n in numbers { if p.get(n) is .Some(v) { out.push((join_words(split_dashes(n), "_"), number(v))) } }
+    out
+}
+
+priv fn split_dashes(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split("-") { out.push(w.clone()) }
+    out
+}
+
+/// A number the parser has checked, as JSON.
+priv fn number(text: str) -> std.json.Value {
+    let digits: str = if text.starts_with("+") { text[1..text.len].clone() } else { text.clone() }
+    let whole: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+    if whole is .Some(n) { return jint(n) }
+    jfloat32(std.num.parse_f32(digits) ?? 0.0)
+}
+
+priv fn Parsed.image_query(p: Parsed) -> str {
+    "fit=${p.text("fit")}&dither=${!p.has("no-dither")}&threshold=${number(p.text("threshold")).encode()}&invert=${p.has("invert")}"
+}
+
+/// The last part of a path.
+priv fn file_name(path: str) -> str {
+    let from: u64 = try { path.rfind("/")? + 1 } catch { _ => 0 }
+    path[from..path.len].clone()
+}
+
+priv fn lighting(v: std.json.Value) -> Reply { Reply { value: v.clone(), text: format_lighting(v) } }
+priv fn oled(v: std.json.Value) -> Reply { Reply { value: v.clone(), text: format_oled(v) } }
+
+/// Carry out any command but `daemon`, and return what to print.
+pub fn run_command(p: Parsed, socket: str) -> str needs { CliIo } fails { Failed } {
+    let d = Daemon { socket: socket.clone() }
+    let r: Reply = if p.command == "onboard" || p.command.starts_with("onboard ") {
+        run_onboard(p, d)?
+    } else if p.command.starts_with("oled ") {
+        run_oled(p, d)?
+    } else if p.command.starts_with("profile ") {
+        run_profile(p, d)?
+    } else {
+        run_simple(p, d)?
+    }
+    if p.has("json") { json_pretty(json_sorted(r.value)) } else { r.text }
+}
+
+priv fn run_simple(p: Parsed, d: Daemon) -> Reply needs { CliIo } fails { Failed } {
+    match p.command {
+        "status" => {
+            let v = d.get("/v1/status")?
+            Reply { text: format_status(v), value: v }
+        },
+        "keys" => {
+            let v = d.get(if p.get("form") is .Some(f) { "/v1/keys?form=${f}" } else { "/v1/keys" })?
+            Reply { text: format_keys(v), value: v }
+        },
+        "schema" => {
+            let v = std.json.Value.parse(API_SCHEMA) ?? .Null
+            Reply { text: json_pretty(json_sorted(v)), value: v }
+        },
+        "reference" => Reply { text: reference(), value: jstr(reference()) },
+        "update" => {
+            let v = update(p.has("check"), p.has("force"))?
+            Reply { text: format_update(v), value: v }
+        },
+        "raw" => {
+            let v = run_raw(p, d)?
+            Reply { text: json_pretty(json_sorted(v)), value: v }
+        },
+        "fill" => lighting(d.post("/v1/lighting/fill", p.members(["color"], []))?),
+        "set" => {
+            let words: Vec<str> = p.all("pairs")
+            if words.len() % 2 != 0 { fail failed("expected SELECTOR COLOR pairs, got an odd number of arguments") }
+            let keys: Vec<(str, std.json.Value)> = []
+            for i in 0..words.len() / 2 {
+                // A repeated selector keeps its last color.
+                let k: str = words[2 * i].clone()
+                keys.retain(|pair: (str, std.json.Value)| -> bool { pair.0 != k })
+                keys.push((k, jstr(words[2 * i + 1])))
+            }
+            lighting(d.post("/v1/lighting/keys", [("keys", jobj(move keys))])?)
+        },
+        "clear" => lighting(d.post("/v1/lighting/keys/clear", [("keys", jopt(p.get("selector")))])?),
+        "effect" => {
+            let body = p.members(["color", "from", "to", "background", "direction"], ["period-ms", "wavelength"])
+            body.push(("type", jstr(p.text("name"))))
+            lighting(d.post("/v1/lighting/effect", move body)?)
+        },
+        "reactive" => {
+            let body = p.members(["color"], ["fade-ms", "speed", "width"])
+            body.push(("type", jstr(p.text("mode"))))
+            lighting(d.post("/v1/lighting/reactive", move body)?)
+        },
+        "brightness" => lighting(request(d.socket, "PUT", "/v1/lighting/brightness", .Json { value: jobj([("brightness", number(p.text("percent")))]) })?),
+        "flash" => {
+            let body = p.members(["color"], ["duration-ms", "blink-ms"])
+            body.push(("keys", jstr(p.text("selector"))))
+            Reply { value: d.post("/v1/lighting/flash", move body)?, text: "flashing" }
+        },
+        "frame" => {
+            let v = d.get("/v1/lighting/frame")?
+            Reply { text: format_frame(v), value: v }
+        },
+        other => fail failed("unknown command ${other}"),
+    }
+}
+
+priv fn run_raw(p: Parsed, d: Daemon) -> std.json.Value needs { CliIo } fails { Failed } {
+    let body: Payload = if p.get("body") is .Some(b) {
+        if b.starts_with("@") {
+            .Bytes { bytes: reading(b[1..b.len])? }
+        } else {
+            .Json { value: std.json.Value.parse(b) ?? fail failed("BODY is not valid JSON (use @FILE for raw bytes)") }
+        }
+    } else {
+        .Empty
+    }
+    let path: str = p.text("path")
+    // Anything that would end the request line early.
+    for i in 0..path.len { if path.byte(i) <= ' ' { fail failed("PATH must not contain spaces; write them as %20") } }
+    request(d.socket, upper_ascii(p.text("method")), path, body)?
+}
+
+priv fn upper_ascii(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let v: u32 = c
+        out.push_scalar(if v >= 'a' && v <= 'z' { v - 32 } else { v })
+    }
+    out
+}
+
+priv fn run_oled(p: Parsed, d: Daemon) -> Reply needs { CliIo } fails { Failed } {
+    match p.command {
+        "oled text" => oled(d.post("/v1/oled/text", [("text", jstr(join_words(p.all("text"), " "))), ("align", jstr(p.text("align")))])?),
+        "oled image" => {
+            let path: str = p.text("path")
+            let bytes = reading(path)?
+            oled(request(d.socket, "POST", "/v1/oled/image?name=${urlencode(file_name(path))}&${p.image_query()}", .Bytes { bytes })?)
+        },
+        "oled clock" => oled(d.post("/v1/oled/clock", p.members(["format"], []))?),
+        "oled sysinfo" => oled(d.post("/v1/oled/sysinfo", [])?),
+        "oled blank" => oled(d.post("/v1/oled/blank", [])?),
+        "oled release" => oled(d.post("/v1/oled/release", [])?),
+        "oled notify" => {
+            let body = p.members([], ["duration-ms"])
+            body.push(("text", jstr(join_words(p.all("text"), " "))))
+            Reply { value: d.post("/v1/oled/notify", move body)?, text: "notification shown" }
+        },
+        "oled preview" => {
+            let v = d.get("/v1/oled/preview")?
+            Reply { text: format_preview(v), value: v }
+        },
+        _ => oled(d.get("/v1/oled")?),
+    }
+}
+
+priv fn run_profile(p: Parsed, d: Daemon) -> Reply needs { CliIo } fails { Failed } {
+    let url: str = "/v1/profiles/${urlencode(p.text("name"))}"
+    match p.command {
+        "profile save" => {
+            let v = request(d.socket, "PUT", url, .Json { value: jobj([]) })?
+            Reply { text: "saved ${text_at(v, "saved", "")}", value: v }
+        },
+        "profile apply" => {
+            let v = d.post("${url}/apply", [])?
+            Reply { text: "applied ${text_at(v, "applied", "")}", value: v }
+        },
+        "profile show" => {
+            let v = d.get(url)?
+            Reply { text: json_pretty(json_sorted(v)), value: v }
+        },
+        "profile delete" => {
+            let v = request(d.socket, "DELETE", url, .Empty)?
+            Reply { text: "deleted ${text_at(v, "deleted", "")}", value: v }
+        },
+        _ => {
+            let v = d.get("/v1/profiles")?
+            Reply { text: format_profiles(v), value: v }
+        },
+    }
+}
+
+priv fn edited(v: std.json.Value) -> Reply { Reply { value: v.clone(), text: format_onboard_edit(v) } }
+
+priv fn run_onboard(p: Parsed, d: Daemon) -> Reply needs { CliIo } fails { Failed } {
+    let slots: str = "/v1/onboard/slots"
+    let slot: str = "${slots}/${if p.has("slot") { number(p.text("slot")).encode() } else { "" }}"
+    let write: bool = p.has("write")
+    match p.command {
+        "onboard list" => {
+            let v = d.get(slots)?
+            Reply { text: format_onboard_list(v), value: v }
+        },
+        "onboard read" => {
+            let v = d.get(if p.has("bin") { "${slot}?bytes=true" } else { slot })?
+            if p.get("bin") is .Some(path) { writing(path, raw_bytes(v)?)? }
+            Reply { text: format_onboard_slot(v, p.has("oled")), value: v }
+        },
+        "onboard select" => {
+            let v = d.post("${slot}/select", [])?
+            Reply { text: "keyboard switched to slot ${member(v, "selected").encode()}", value: v }
+        },
+        "onboard remap" => {
+            let layer: str = if p.has("meta") { "meta" } else { "base" }
+            edited(d.post("${slot}/remap", [("key", jstr(p.text("key"))), ("to", jstr(p.text("target"))), ("layer", jstr(layer)), ("write", jbool(write))])?)
+        },
+        "onboard rename" => edited(d.post("${slot}/name", [("name", jstr(p.text("name"))), ("write", jbool(write))])?),
+        "onboard oled" => {
+            let bytes = reading(p.text("path"))?
+            edited(request(d.socket, "POST", "${slot}/oled?${p.image_query()}&write=${write}", .Bytes { bytes })?)
+        },
+        "onboard restore" => {
+            let bytes = reading(p.text("file"))?
+            edited(request(d.socket, "PUT", "${slot}?write=${write}", .Bytes { bytes })?)
+        },
+        "onboard dump" => {
+            let len: str = if p.get("len") is .Some(n) { "?len=${number(n).encode()}" } else { "" }
+            let v = d.get("/v1/onboard/files/${urlencode(p.text("file"))}${len}")?
+            let bytes = raw_bytes(v)?
+            if p.get("out") is .Some(path) {
+                writing(path, bytes)?
+                return Reply { text: "saved ${bytes.len()} bytes of file ${text_at(v, "file", "?")}", value: v }
+            }
+            Reply { text: hex_dump(bytes), value: v }
+        },
+        _ => lighting(d.post("/v1/lighting/effect", [("type", jstr("onboard"))])?),
+    }
+}

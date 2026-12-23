@@ -1,0 +1,284 @@
+namespace apexkb_blood
+
+// Per-frame color computation for software lighting effects.
+
+priv const TAU: f32 = 6.2831855
+
+/// Position of a key along `dir`, in key units from the start edge.
+priv fn along(key: KeyDef, dir: Direction, size: (f32, f32)) -> f32 {
+    let (x, y) = key.center()
+    match dir { .Right => x, .Left => size.0 - x, .Down => y, .Up => size.1 - y }
+}
+
+/// How far `t_ms` is into a period, from 0 up to 1.
+priv fn phase(t_ms: u64, period_ms: u32) -> f32 {
+    let p: u64 = std.num.max(period_ms, 1u32).to_u64()
+    (t_ms % p).to_f32() / p.to_f32()
+}
+
+/// Cheap deterministic per-key hash, from 0 up to 1.
+priv fn hash01(code: u8, salt: u32) -> f32 {
+    let x: u32 = code.to_u32().wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B)
+    x = x ^ (x >> 15)
+    x = x.wrapping_mul(0x2C1B_3C6D)
+    x = x ^ (x >> 12)
+    (x & 0xFFFF).to_f32() / 65536.0
+}
+
+/// Color of one key under `effect` at time `t_ms`. `.None` means the effect
+/// does not drive lighting (onboard mode).
+pub fn effect_color(effect: Effect, key: KeyDef, size: (f32, f32), t_ms: u64) -> Option<Rgb> {
+    .Some(match effect {
+        .Onboard => return .None,
+        .Off => BLACK,
+        .Static { color } => color,
+        .Breathe { color, period_ms } => color.scale(0.5 - 0.5 * std.f32.cos(phase(t_ms, period_ms) * TAU)),
+        .Spectrum { period_ms } => Rgb.from_hsv(phase(t_ms, period_ms) * 360.0, 1.0, 1.0),
+        .Wave { period_ms, wavelength, direction } => {
+            let pos: f32 = along(key, direction, size) / std.num.max(wavelength, 0.1f32)
+            Rgb.from_hsv((pos - phase(t_ms, period_ms)) * 360.0, 1.0, 1.0)
+        }
+        .Gradient { start, end, direction } => {
+            let extent: f32 = match direction { .Left | .Right => size.0, .Up | .Down => size.1 }
+            start.lerp(end, along(key, direction, size) / extent)
+        }
+        .Twinkle { color, background, period_ms } => {
+            // Each key gets its own offset and a slightly different period so
+            // the glints never line up.
+            let period: u32 = saturating_u32(period_ms.to_f32() * (0.6 + 0.8 * hash01(key.code, 1)))
+            let offset: u64 = saturating_u32(hash01(key.code, 2) * period.to_f32()).to_u64()
+            // A short spike, then rest.
+            let glint: f32 = std.num.max(1.0 - phase(t_ms + offset, period) * 4.0, 0.0f32)
+            background.lerp(color, glint * glint)
+        }
+    })
+}
+
+/// `x` rounded towards zero, kept within a `u32`.
+priv fn saturating_u32(x: f32) -> u32 { if x >= 4294967296.0 { 0xFFFF_FFFF } else if x > 0.0 { x.to_u32() } else { 0 } }
+
+/// Milliseconds from `at` to `now`.
+priv fn ms_since(at: u64, now: u64) -> f32 {
+    let ns: u64 = ns_since(at, now)
+    ((ns / 1_000_000_000).to_f32() + (ns % 1_000_000_000).to_f32() / 1_000_000_000.0) * 1000.0
+}
+
+/// How strongly the reactive layer covers each key code this tick, from 0
+/// (not at all) to 1 (the reactive color only). `.None` when nothing is lit.
+priv fn reactive_levels(reactive: Reactive, presses: [Press], form: FormFactor, now: u64) -> Option<[f32; 256]> {
+    if presses.len == 0 { return .None }
+    let levels: [f32; 256] = [0.0; 256]
+    match reactive {
+        .Off => return .None,
+        .Keys { fade_ms, .. } => for p in presses {
+            let level: f32 = if p.released is .Some(at) { 1.0 - ms_since(at, now) / std.num.max(fade_ms, 1u32).to_f32() } else { 1.0 }
+            let i: u64 = p.key.to_u64()
+            levels[i] = std.num.max(levels[i], level)
+        },
+        .Ripple { fade_ms, speed, width, .. } => for p in presses {
+            let .Some(origin) = key_by_code(p.key) else { continue }
+            if !form.has(origin) { continue }
+            let (ox, oy) = origin.center()
+            let age: f32 = ms_since(p.at, now)
+            let fade: f32 = 1.0 - age / std.num.max(fade_ms, 1u32).to_f32()
+            if fade <= 0.0 { continue }
+            let radius: f32 = speed * age / 1000.0
+            for key in KEYS {
+                if !form.has(key) { continue }
+                let (x, y) = key.center()
+                let off: f32 = std.f32.abs(std.f32.sqrt((x - ox) * (x - ox) + (y - oy) * (y - oy)) - radius)
+                let level: f32 = (1.0 - off / std.num.max(width, 0.1f32)) * fade
+                let i: u64 = key.code.to_u64()
+                levels[i] = std.num.max(levels[i], level)
+            }
+        },
+    }
+    .Some(levels)
+}
+
+/// Who drives the LEDs.
+@derive(Copy, Eq, Show)
+pub enum FrameMode {
+    /// The keyboard's onboard profile.
+    Onboard,
+    /// apexkb drives every key.
+    Full,
+    /// Onboard lighting stays on underneath; only the frame's keys are set.
+    Overlay,
+}
+
+/// What the render thread should send for lighting this tick. `colors` is
+/// empty in onboard mode.
+@derive(Eq)
+pub struct LightingFrame { mode: FrameMode, colors: Vec<KeyColor> }
+
+pub fn LightingFrame.onboard() -> LightingFrame { LightingFrame { mode: .Onboard, colors: [] } }
+
+/// The mode's name in the API.
+pub fn FrameMode.name(m: FrameMode) -> str {
+    match m { .Onboard => "onboard", .Full => "software", .Overlay => "overlay" }
+}
+
+/// What the active flashes do to one key this tick.
+@derive(Copy)
+priv enum FlashHit {
+    None,
+    /// Only blinking flashes in their off phase cover the key.
+    Off,
+    /// A flash in its on phase shows this color.
+    On { color: Rgb },
+}
+
+/// Final colors with overrides, reactive presses, flashes and brightness
+/// applied.
+///
+/// With the onboard effect, only keys that have an override, a reactive
+/// highlight or an active flash are emitted, so the rest of the board keeps
+/// its onboard lighting. A blinking flash's off phase then shows the key's
+/// override, or black, since the keyboard cannot hand a single key back to
+/// its onboard lighting. Reactive highlights fade from black there too.
+pub fn render_lighting(lighting: Lighting, presses: [Press], flashes: [Flash], form: FormFactor, t_ms: u64, now: u64) -> LightingFrame {
+    let brightness: f32 = std.num.min(lighting.brightness, 100u8).to_f32() / 100.0
+    // Resolve the flashes per key code first, so the cost stays linear in
+    // the number of flashes. The newest flash that is on wins.
+    let hits: [FlashHit; 256] = [.None; 256]
+    for f in flashes {
+        let on: bool = if f.blink_ms is .Some(b) {
+            ns_since(f.started, now) / 1_000_000 / std.num.max(b, 1u32).to_u64() % 2 == 0
+        } else { true }
+        for k in f.keys {
+            let i: u64 = k.to_u64()
+            if on { hits[i] = .On { color: f.color } } else if hits[i] is .None { hits[i] = .Off }
+        }
+    }
+    let overrides: [Option<Rgb>; 256] = [.None; 256]
+    for k in lighting.keys { overrides[k.key.to_u64()] = .Some(k.color) }
+    let reactive = reactive_levels(lighting.reactive, presses, form, now)
+    let reactive_color: Rgb = match lighting.reactive { .Keys { color, .. } => color, .Ripple { color, .. } => color, .Off => BLACK }
+    let size = form.size()
+    let colors: Vec<KeyColor> = Vec.with_capacity(KEYS.len)
+    for key in KEYS {
+        if !form.has(key) { continue }
+        let i: u64 = key.code.to_u64()
+        let c: Option<Rgb> = overrides[i]
+        if c is .None { c = effect_color(lighting.effect, key, size, t_ms) }
+        if reactive is .Some(levels) && levels[i] > 0.0 { c = .Some((c ?? BLACK).lerp(reactive_color, levels[i])) }
+        match hits[i] {
+            .On { color } => c = .Some(color),
+            .Off => c = .Some(c ?? BLACK),
+            .None => {}
+        }
+        if c is .Some(color) { colors.push(KeyColor { key: key.code, color: color.scale(brightness) }) }
+    }
+    let mode: FrameMode = if !(lighting.effect is .Onboard) { .Full } else if colors.len() > 0 { .Overlay } else { .Onboard }
+    LightingFrame { mode, colors: move colors }
+}
+
+// Tests
+
+priv const SECOND: u64 = 1_000_000_000
+priv const MS: u64 = 1_000_000
+
+priv fn code_of(name: str) -> u8 {
+    let .Some(k) = find_key(name) else { return 0 }
+    k.code
+}
+
+priv fn color_in_frame(f: LightingFrame, name: str) -> Option<Rgb> {
+    let code: u8 = code_of(name)
+    for k in f.colors { if k.key == code { return .Some(k.color) } }
+    .None
+}
+
+priv fn lit(effect: Effect, reactive: Reactive) -> Lighting {
+    let l = Lighting.new()
+    l.effect = effect
+    l.reactive = reactive
+    l
+}
+
+priv fn test_flash(color: Rgb, blink_ms: Option<u32>) -> Flash {
+    let a: u8 = code_of("a")
+    Flash { keys: [a, a], color, started: SECOND, until: 6 * SECOND, blink_ms }
+}
+
+test "onboard renders nothing" {
+    assert render_lighting(Lighting.new(), [], [], .Tkl, 0, 0) == LightingFrame.onboard()
+}
+
+test "onboard with overrides is an overlay" {
+    let l = Lighting.new()
+    let red = rgb(255, 0, 0)
+    let green = rgb(0, 255, 0)
+    l.set_key(code_of("esc"), red)
+    let flash = test_flash(green, .Some(100))
+    let on = render_lighting(l, [], [flash.clone()], .Tkl, 0, SECOND + 50 * MS)
+    assert on.mode == .Overlay && on.colors.len() == 2
+    assert color_in_frame(on, "esc") == .Some(red) && color_in_frame(on, "a") == .Some(green)
+    // Off phase of the blink: the key has no override, so it goes dark.
+    let off = render_lighting(l, [], [flash], .Tkl, 0, SECOND + 150 * MS)
+    assert off.colors.len() == 2 && color_in_frame(off, "a") == .Some(BLACK)
+}
+
+test "overrides and brightness" {
+    let l = lit(.Static { color: rgb(0, 0, 200) }, .Off)
+    l.set_key(code_of("esc"), rgb(200, 0, 0))
+    l.brightness = 50
+    let f = render_lighting(l, [], [], .Tkl, 0, 0)
+    assert f.mode == .Full
+    assert color_in_frame(f, "esc") == .Some(rgb(100, 0, 0))
+    assert color_in_frame(f, "a") == .Some(rgb(0, 0, 100))
+}
+
+test "newest lit flash wins" {
+    let l = lit(.Static { color: rgb(0, 0, 255) }, .Off)
+    let red = rgb(255, 0, 0)
+    let green = rgb(0, 255, 0)
+    let both = [test_flash(red, .None), test_flash(green, .Some(100))]
+    // A newer flash covers an older one while it is lit, and lets it show
+    // through during its off phase.
+    assert color_in_frame(render_lighting(l, [], both, .Tkl, 0, SECOND + 50 * MS), "a") == .Some(green)
+    assert color_in_frame(render_lighting(l, [], both, .Tkl, 0, SECOND + 150 * MS), "a") == .Some(red)
+    // With nothing lit underneath, the effect color shows.
+    assert color_in_frame(render_lighting(l, [], both[1..], .Tkl, 0, SECOND + 150 * MS), "a") == .Some(rgb(0, 0, 255))
+}
+
+test "reactive keys hold then fade" {
+    let white = rgb(255, 255, 255)
+    let l = lit(.Static { color: BLACK }, .Keys { color: white, fade_ms: 100 })
+    let press = Press { key: code_of("a"), at: SECOND, released: .None }
+    assert color_in_frame(render_lighting(l, [press], [], .Tkl, 0, SECOND + 500 * MS), "a") == .Some(white)
+    press.released = .Some(SECOND + 500 * MS)
+    assert color_in_frame(render_lighting(l, [press], [], .Tkl, 0, SECOND + 550 * MS), "a") == .Some(rgb(128, 128, 128))
+    assert color_in_frame(render_lighting(l, [press], [], .Tkl, 0, SECOND + 600 * MS), "a") == .Some(BLACK)
+    assert l.reactive.lights(press, SECOND + 550 * MS)
+    assert !l.reactive.lights(press, SECOND + 600 * MS)
+}
+
+test "reactive on onboard lights only pressed keys" {
+    let red = rgb(255, 0, 0)
+    let l = lit(.Onboard, .Keys { color: red, fade_ms: 100 })
+    let f = render_lighting(l, [Press { key: code_of("a"), at: SECOND, released: .None }], [], .Tkl, 0, SECOND)
+    assert f.mode == .Overlay && f.colors.len() == 1 && color_in_frame(f, "a") == .Some(red)
+}
+
+test "ripple spreads out" {
+    let l = lit(.Off, .Ripple { color: rgb(255, 255, 255), fade_ms: 1000, speed: 10.0, width: 1.0 })
+    let press = Press { key: code_of("g"), at: SECOND, released: .None }
+    let at_0 = render_lighting(l, [press], [], .Tkl, 0, SECOND)
+    assert (color_in_frame(at_0, "g") ?? BLACK).r > 250
+    assert color_in_frame(at_0, "k") == .Some(BLACK)
+    // At 300 ms the ring has travelled 3 keys: it is on k and has left g.
+    let at_300 = render_lighting(l, [press], [], .Tkl, 0, SECOND + 300 * MS)
+    assert (color_in_frame(at_300, "k") ?? BLACK).r > 150
+    assert color_in_frame(at_300, "g") == .Some(BLACK)
+    assert color_in_frame(render_lighting(l, [press], [], .Tkl, 0, 2 * SECOND), "k") == .Some(BLACK)
+}
+
+test "gradient endpoints" {
+    let f = render_lighting(lit(.Gradient { start: rgb(255, 0, 0), end: rgb(0, 0, 255), direction: .Right }, .Off), [], [], .Tkl, 0, 0)
+    let esc = color_in_frame(f, "esc") ?? BLACK
+    let right = color_in_frame(f, "right") ?? BLACK
+    assert esc.r > 200 && esc.b < 50
+    assert right.b > 200 && right.r < 50
+}

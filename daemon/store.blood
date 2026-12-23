@@ -1,0 +1,182 @@
+namespace apexkb_blood
+
+// On-disk persistence: current settings and named profiles, as JSON under
+// `$XDG_CONFIG_HOME/apexkb`.
+//
+// The current lighting lives in `state.json` and the OLED mode in
+// `oled.json`, so lighting changes do not rewrite image frames. Before an
+// onboard profile slot is written, its old bytes are kept in `onboard/`.
+
+pub struct Store { dir: str }
+
+pub enum StoreError {
+    BadName,
+    NoProfile { name: str },
+    Io { why: str },
+    Corrupt { why: str },
+}
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .BadName => "profile names may only contain letters, digits, '-' and '_'",
+        .NoProfile { name } => "no profile named ${quoted(name)}",
+        .Io { why } => why.clone(),
+        .Corrupt { why } => "corrupt settings file: ${why}",
+    }
+}
+
+pub fn default_config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) { return "${dir}/apexkb" }
+    if std.sys.Env.var("HOME") is .Some(home) { return "${home}/.config/apexkb" }
+    "./apexkb"
+}
+
+priv fn Store.state_path(s: Store) -> str { "${s.dir}/state.json" }
+priv fn Store.oled_path(s: Store) -> str { "${s.dir}/oled.json" }
+
+priv fn Store.profile_path(s: Store, name: str) -> str fails { StoreError } {
+    if name.len == 0 || name.len > 64 { fail StoreError.BadName }
+    for i in 0..name.len {
+        let b: u8 = name.byte(i)
+        let word: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !word && b != '-' && b != '_' { fail StoreError.BadName }
+    }
+    "${s.dir}/profiles/${name}.json"
+}
+
+/// Write through a temporary file, so concurrent writes never install a
+/// half-written file.
+priv fn write_json(path: str, v: std.json.Value) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        std.sys.Fs.make_dir_all(parent_dir(path).to_owned())?
+        std.sys.Fs.write_atomic(path, json_pretty(v))?
+    } catch { e => fail StoreError.Io { why: "${e}" } }
+}
+
+/// The JSON in a file, or `.None` if there is no such file.
+priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { StoreError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound { return .None }
+            fail StoreError.Io { why: "${at}: ${kind.message()}" }
+        }
+    }
+    try { .Some(std.json.Value.parse_bytes(bytes.view_of())?) } catch {
+        std.json.Bad { at, expected, .. } => fail StoreError.Corrupt { why: "expected ${expected} at byte ${at} of ${path}" }
+    }
+}
+
+priv fn corrupt(e: BadJson) -> StoreError { .Corrupt { why: e.why.clone() } }
+
+/// Keep the bytes of onboard slot `slot` (1-5) from before a write, as a
+/// file `apexkb onboard restore` accepts. Returns its path.
+pub fn Store.backup_onboard(s: Store, slot: u8, bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let stamp: str = strftime("%Y%m%d-%H%M%S%.3f", local_now()) ?? "undated"
+    let path: str = "${s.dir}/onboard/slot${slot}-${stamp}.bin"
+    try {
+        std.sys.Fs.make_dir_all(parent_dir(path).to_owned())?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch { e => fail StoreError.Io { why: "${e}" } }
+    path
+}
+
+/// The last saved settings, or defaults if there are none yet.
+pub fn Store.load_state(s: Store) -> Settings needs { std.sys.Fs } fails { StoreError } {
+    let settings = Settings.new()
+    let saved = read_json(s.state_path())?
+    if saved is .Some(v) { settings = try { Settings.from_json(v)? } catch { e => fail corrupt(e) } }
+    if read_json(s.oled_path())? is .Some(v) {
+        settings.oled = try { OledMode.from_json(v)? } catch { e => fail corrupt(e) }
+    } else if saved is .Some(_) {
+        // Older versions kept the OLED mode in state.json. Move it out
+        // before the next lighting save drops it from there.
+        s.save_oled(settings.oled)?
+    }
+    settings
+}
+
+pub fn Store.save_lighting(s: Store, l: Lighting) needs { std.sys.Fs } fails { StoreError } {
+    write_json(s.state_path(), jobj([("lighting", l.to_json())]))?
+}
+
+pub fn Store.save_oled(s: Store, m: OledMode) needs { std.sys.Fs } fails { StoreError } {
+    write_json(s.oled_path(), m.to_json())?
+}
+
+pub fn Store.list_profiles(s: Store) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let entries = try { std.sys.Fs.list("${s.dir}/profiles")? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return [] }
+            fail StoreError.Io { why: "${path}: ${kind.message()}" }
+        }
+    }
+    let names: Vec<str> = []
+    for e in entries { if e.name.len > 5 && e.name.ends_with(".json") { names.push(e.name[0..e.name.len - 5].clone()) } }
+    names.sort()
+    names
+}
+
+pub fn Store.load_profile(s: Store, name: str) -> Settings needs { std.sys.Fs } fails { StoreError } {
+    let .Some(v) = read_json(s.profile_path(name)?)? else { fail StoreError.NoProfile { name: name.clone() } }
+    try { Settings.from_json(v)? } catch { e => fail corrupt(e) }
+}
+
+pub fn Store.save_profile(s: Store, name: str, settings: Settings) needs { std.sys.Fs } fails { StoreError } {
+    write_json(s.profile_path(name)?, settings.to_json())?
+}
+
+pub fn Store.delete_profile(s: Store, name: str) needs { std.sys.Fs } fails { StoreError } {
+    let file: str = s.profile_path(name)?
+    try { std.sys.Fs.remove(file)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { fail StoreError.NoProfile { name: name.clone() } }
+            fail StoreError.Io { why: "${path}: ${kind.message()}" }
+        }
+    }
+}
+
+test "profiles round trip" {
+    provide { std.sys.MemFs() } {
+        let store = Store { dir: "/cfg/apexkb" }
+        assert store.list_profiles()?.len() == 0
+        let s = Settings.new()
+        s.lighting.effect = .Spectrum { period_ms: 1234 }
+        s.oled = .Clock { format: "%H" }
+        store.save_profile("gaming", s)?
+        assert store.list_profiles()? == ["gaming"]
+        assert store.load_profile("gaming")?.to_json().encode() == s.to_json().encode()
+        assert (try { store.save_profile("../evil", s)?; false } catch { e => e is .BadName })
+        store.delete_profile("gaming")?
+        assert (try { let _ = store.load_profile("gaming")?; false } catch { e => e is .NoProfile { .. } })
+        assert (try { store.delete_profile("gaming")?; false } catch { e => e is .NoProfile { .. } })
+    }
+}
+
+test "state is split and migrated" {
+    provide { std.sys.MemFs() } {
+        let store = Store { dir: "/cfg/apexkb" }
+        assert store.load_state()?.oled is .Sysinfo
+
+        // An OLED change alone, with no lighting saved yet, survives.
+        store.save_oled(.Blank)?
+        assert store.load_state()?.oled is .Blank
+        std.sys.Fs.remove(store.oled_path())?
+
+        // A state.json from before the split still has the OLED mode in it.
+        let old = Settings.new()
+        old.lighting.brightness = 40
+        old.oled = .Clock { format: "%H" }
+        write_json(store.state_path(), old.to_json())?
+        let loaded = store.load_state()?
+        assert loaded.lighting.brightness == 40
+        assert loaded.oled is .Clock { .. }
+
+        // Saving lighting alone keeps the migrated OLED mode.
+        loaded.lighting.effect = .Off
+        store.save_lighting(loaded.lighting)?
+        let back = store.load_state()?
+        assert back.lighting.effect is .Off
+        assert back.oled is .Clock { .. }
+        for e in std.sys.Fs.list("/cfg/apexkb")? { assert !e.name.ends_with(".tmp") }
+    }
+}

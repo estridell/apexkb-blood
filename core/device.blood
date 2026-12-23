@@ -1,0 +1,212 @@
+namespace apexkb_blood
+
+/// Pause after each onboard frame, as GG paces them.
+priv const FRAME_GAP_MS: i64 = 5
+/// Wait between asking for a buffer read and reading the answer; reading
+/// right away can return the buffer before the keyboard has filled it.
+priv const READ_SETTLE_MS: i64 = 2
+/// Longest wait for the answer to an open or push. GG's capture shows the
+/// open answered after about 300 ms.
+priv const ACK_TIMEOUT_MS: u64 = 2000
+/// Longest wait for the answer to a pull. Some boards answer `85 01`, others
+/// (the Apex 7 in steelseriesgg-rs' capture) only send an input report.
+priv const PULL_TIMEOUT_MS: u64 = 200
+/// Wait after a commit before switching slots. GG waits 250 ms, and a switch
+/// sent right after a commit can be ignored.
+priv const COMMIT_SETTLE_MS: i64 = 250
+
+pub enum KeyboardError {
+    NotFound,
+    Permission { path: str },
+    Io { why: str },
+    Onboard { why: str },
+    Profile { error: ProfileError },
+}
+
+pub fn KeyboardError.message(e: KeyboardError) -> str {
+    match e {
+        .NotFound => "no supported SteelSeries Apex keyboard found",
+        .Permission { path } => "permission denied opening ${path}; install packaging/70-apexkb.rules into /etc/udev/rules.d and replug the keyboard",
+        .Io { why } => "keyboard I/O failed: ${why}",
+        .Onboard { why } => "onboard profile: ${why}",
+        .Profile { error } => error.message(),
+    }
+}
+
+priv fn io_failed(e: IoFault) -> KeyboardError { .Io { why: e.why.clone() } }
+
+/// Static facts about a connected keyboard.
+pub struct DeviceInfo {
+    model: Model,
+    firmware: Option<str>,
+    serial: Option<str>,
+    /// Its control node, `/dev/hidrawN`.
+    path: str,
+}
+
+/// A connected Apex keyboard, opened on its control interface.
+pub linear struct Keyboard { control: std.os.Fd, info: DeviceInfo }
+
+pub fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+/// Milliseconds on the monotonic clock.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Open the first supported keyboard.
+pub fn Keyboard.open() -> Keyboard needs { std.os.Libc, Hid, std.sys.Fs } fails { KeyboardError } {
+    let nodes = try { hid_devices()? } catch { e => fail KeyboardError.Io { why: "${e}" } }
+    for h in nodes {
+        if h.vid != STEELSERIES_VID || h.interface != .Some(CONTROL_INTERFACE) { continue }
+        if model_by_pid(h.pid) is .Some(m) { return Keyboard.open_path(m.clone(), h.path)? }
+    }
+    fail KeyboardError.NotFound
+}
+
+pub fn Keyboard.open_path(model: Model, path: str) -> Keyboard needs { std.os.Libc, Hid } fails { KeyboardError } {
+    let fd = try { hid_open(path, true)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EACCES { fail KeyboardError.Permission { path: path.clone() } }
+            fail io_failed(errno_fault(std.os.Errno { code }))
+        }
+    }
+    errdefer { let _ = try std.os.close(move fd) }
+    let firmware = query_text(fd, CMD_FIRMWARE, OUTPUT_LEN)?
+    let serial = query_text(fd, CMD_SERIAL, 19)?
+    Keyboard { control: move fd, info: DeviceInfo { model: model.clone(), firmware, serial, path: path.clone() } }
+}
+
+/// Send a query command, wait briefly for its reply and read its first
+/// `len` bytes as text.
+priv fn query_text(fd: std.os.Fd, cmd: u8, len: u64) -> Option<str> needs { std.os.Libc } fails { KeyboardError } {
+    let reply: [u8; 64] = [0; 64]
+    let got = try {
+        hid_drain(fd)?
+        hid_write(fd, command_report(cmd).view_of())?
+        hid_read(fd, mut reply, 200)?
+    } catch { e => fail io_failed(e) }
+    if got is .None { .None } else { .Some(ascii_reply(reply[0..len])) }
+}
+
+pub fn Keyboard.close(move kb: Keyboard) needs { std.os.Libc } {
+    let Keyboard { control, info: _ } = move kb
+    let _ = try std.os.close(move control)
+}
+
+/// Set the given keys to the given colors. Keys not listed keep their
+/// current color. Switches the keyboard out of onboard lighting.
+pub fn Keyboard.set_colors(kb: Keyboard, colors: [KeyColor]) needs { Hid } fails { KeyboardError } {
+    for packet in direct_colors(colors) { kb.feature(packet.view_of())? }
+}
+
+/// Return lighting control to the keyboard's onboard profile.
+pub fn Keyboard.onboard_lighting(kb: Keyboard) needs { std.os.Libc } fails { KeyboardError } {
+    kb.output(command_report(CMD_ONBOARD).view_of())?
+}
+
+pub fn Keyboard.draw_oled(kb: Keyboard, frame: Frame) needs { Hid } fails { KeyboardError } {
+    kb.feature(oled_report(frame).view_of())?
+}
+
+priv fn Keyboard.feature(kb: Keyboard, report: [u8]) needs { Hid } fails { KeyboardError } {
+    try { hid_send_feature(kb.control, report)? } catch { e => fail io_failed(e) }
+}
+
+priv fn Keyboard.output(kb: Keyboard, report: [u8]) needs { std.os.Libc } fails { KeyboardError } {
+    try { hid_write(kb.control, report)? } catch { e => fail io_failed(e) }
+}
+
+/// Read the first `len` bytes of an onboard file. Changes nothing on the
+/// keyboard.
+pub fn Keyboard.read_file(kb: Keyboard, file: u16, len: u64) -> Vec<u8> needs { std.os.Libc, Hid, std.sys.Clock } fails { KeyboardError } {
+    let out: Vec<u8> = Vec.with_capacity(len + BUFFER_LEN)
+    let offset: u64 = 0
+    while offset < len {
+        kb.onboard_output(pull_frame(file, offset, BUFFER_LEN).view_of(), CMD_PULL, PULL_TIMEOUT_MS, false)?
+        for chunk in 0..BUFFER_LEN / CHUNK_LEN {
+            kb.feature(read_request(chunk * CHUNK_LEN, CHUNK_LEN).view_of())?
+            sleep_ms(READ_SETTLE_MS)
+            let reply = zeros(FEATURE_LEN + 1)
+            let n: u64 = try { hid_get_feature(kb.control, mut reply.view_of_mut())? } catch { e => fail io_failed(e) }
+            if n < 1 + CHUNK_LEN { fail KeyboardError.Onboard { why: "buffer read returned ${n} bytes" } }
+            for i in 1..1 + CHUNK_LEN { out.push(reply[i]) }
+            sleep_ms(FRAME_GAP_MS)
+        }
+        offset += BUFFER_LEN
+    }
+    out.truncate(len)
+    out
+}
+
+priv fn check_slot(slot: u8) fails { KeyboardError } {
+    if slot >= SLOTS { fail KeyboardError.Onboard { why: "slot ${slot.to_u64() + 1} does not exist (1-${SLOTS})" } }
+}
+
+/// Read and parse the profile in `slot` (0-4). Changes nothing on the
+/// keyboard.
+pub fn Keyboard.read_profile(kb: Keyboard, slot: u8) -> Profile needs { std.os.Libc, Hid, std.sys.Clock } fails { KeyboardError } {
+    check_slot(slot)?
+    let bytes = kb.read_file(profile_file(slot), Schema.B.payload_len())?
+    try { Profile.parse(bytes.view_of())? } catch { e => fail KeyboardError.Profile { error: e } }
+}
+
+/// Store `profile` in `slot` (0-4), then switch the keyboard to that slot
+/// like GG does. Nothing reads the write back; read the slot again to verify
+/// it.
+pub fn Keyboard.write_profile(kb: Keyboard, slot: u8, profile: Profile) needs { std.os.Libc, Hid, std.sys.Clock } fails { KeyboardError } {
+    check_slot(slot)?
+    if !profile.checksum_ok() { fail KeyboardError.Onboard { why: "refusing to write a profile whose checksum does not match" } }
+    for step in write_plan(slot, profile.bytes.view_of()) {
+        match step {
+            .Output { report, ack } => {
+                if ack is .Some(cmd) {
+                    kb.onboard_output(report.view_of(), cmd, ACK_TIMEOUT_MS, true)?
+                } else {
+                    kb.output(report.view_of())?
+                    sleep_ms(FRAME_GAP_MS)
+                }
+            }
+            .Feature { report } => {
+                kb.feature(report.view_of())?
+                sleep_ms(FRAME_GAP_MS)
+            }
+        }
+    }
+    sleep_ms(COMMIT_SETTLE_MS)
+    kb.select_profile(slot)?
+}
+
+/// Make the keyboard run the profile in `slot` (0-4). Stored data is not
+/// touched.
+pub fn Keyboard.select_profile(kb: Keyboard, slot: u8) needs { std.os.Libc } fails { KeyboardError } {
+    check_slot(slot)?
+    kb.output(select_frame(slot).view_of())?
+}
+
+/// Send an onboard output frame and wait for the answer that starts with
+/// `cmd`. A refusal is always an error; no answer at all is one only if
+/// `required`, and otherwise any input report ends the wait.
+priv fn Keyboard.onboard_output(kb: Keyboard, report: [u8], cmd: u8, timeout_ms: u64, required: bool) needs { std.os.Libc, std.sys.Clock } fails { KeyboardError } {
+    try { hid_drain(kb.control)? } catch { e => fail io_failed(e) }
+    kb.output(report)?
+    let deadline: u64 = now_ms() + timeout_ms
+    let buf: [u8; 64] = [0; 64]
+    loop {
+        let now: u64 = now_ms()
+        if now >= deadline {
+            if required { fail KeyboardError.Onboard { why: "the keyboard did not answer frame 0x${std.text.fmt_hex_u64(cmd.to_u64(), 2)}" } }
+            break
+        }
+        let got = try { hid_read(kb.control, mut buf, (deadline - now).to_i32() + 1)? } catch { e => fail io_failed(e) }
+        let .Some(n) = got else { continue }
+        if n >= 2 && buf[0] == cmd {
+            if buf[1] != ACK_OK {
+                let c: str = std.text.fmt_hex_u64(cmd.to_u64(), 2)
+                let s: str = std.text.fmt_hex_u64(buf[1].to_u64(), 2)
+                fail KeyboardError.Onboard { why: "the keyboard refused frame 0x${c} (status 0x${s})" }
+            }
+            break
+        }
+        if !required { break }
+    }
+    sleep_ms(FRAME_GAP_MS)
+}

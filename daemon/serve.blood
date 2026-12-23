@@ -1,0 +1,156 @@
+namespace apexkb_blood
+
+// Starting and stopping the daemon: it owns the keyboard, runs software
+// effects and the OLED, and serves the API over a Unix socket and optionally
+// TCP.
+
+pub struct ServeOptions {
+    socket: str,
+    /// Also listen on this TCP address (keep it on localhost).
+    tcp: Option<std.sys.SocketAddr>,
+    config_dir: str,
+}
+
+/// Why the daemon could not start.
+pub struct ServeError { why: str }
+
+/// The version this build reports. Release builds set it through
+/// tools/release.sh; others end in `-dev`, which sorts below every release of
+/// that version.
+pub const VERSION: str = "0.1.0-dev"
+
+/// Default socket path: `$XDG_RUNTIME_DIR/apexkb.sock`.
+pub fn default_socket() -> str needs { std.sys.Env } {
+    let dir: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
+    "${dir}/apexkb.sock"
+}
+
+/// Take over the socket path, unless a daemon already answers there.
+priv fn listen_unix(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { ServeError } {
+    let answered: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(path)?) } catch { _ => .None }
+    if move answered is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+        fail ServeError { why: "another apexkb daemon is already listening on ${path}" }
+    }
+    let _ = try std.sys.Fs.remove(path)
+    try { std.sys.Unix.listen(path, 128)? } catch { e => fail ServeError { why: "binding ${path}: ${e}" } }
+}
+
+priv fn listen_tcp(address: Option<std.sys.SocketAddr>) -> Option<std.os.Fd> needs { std.sys.Net, std.Log } fails { ServeError } {
+    let .Some(addr) = address else { return .None }
+    let fd = try { std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })? } catch {
+        e => fail ServeError { why: "binding ${addr.text()}: ${e}" }
+    }
+    std.Log.info("listening on http://${addr.text()}")
+    .Some(move fd)
+}
+
+/// Linux calls that no Blood service covers.
+pub shareable extern service Proc {
+    fn eventfd(count: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd"
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+}
+
+priv const PR_SET_THP_DISABLE: i32 = 41
+
+/// Run the daemon until SIGINT or SIGTERM, then restore onboard lighting.
+///
+/// The signals are watched before any thread starts, so that every thread
+/// leaves them to the watcher.
+pub fn serve(o: ServeOptions) needs { DaemonIo, Proc, std.sys.Unix, std.sys.Signals, std.tasks.Tasks } fails { ServeError } {
+    // Otherwise the kernel may back a thread stack that uses a few kilobytes
+    // with a 2 MB huge page.
+    let _ = try Proc.prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    let signals = try { std.sys.Signals.open([.Term, .Int])? } catch { e => fail ServeError { why: "watching signals: ${e}" } }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let store = Store { dir: o.config_dir.clone() }
+    let settings = try { store.load_state()? } catch { e => fail ServeError { why: "loading saved state: ${e.message()}" } }
+
+    let unix = listen_unix(o.socket)?
+    defer {
+        std.sys.Net.close_quiet(move unix)
+        let _ = try std.sys.Fs.remove(o.socket)
+    }
+    std.Log.info("listening on ${o.socket}")
+    let tcp = listen_tcp(o.tcp)?
+    defer { if move tcp is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    let bell = try { std.os.from_raw(Proc.eventfd(0, std.os.EFD_NONBLOCK_CLOEXEC)?) } catch { e => fail ServeError { why: e.message() } }
+    defer std.sys.Net.close_quiet(move bell)
+    // Closing one end wakes every request worker.
+    let (stop, stop_end) = try { std.sys.Unix.pair()? } catch { e => fail ServeError { why: "${e}" } }
+    defer std.sys.Net.close_quiet(move stop)
+
+    let state = std.sync.Mutex.new(State.new(move settings))
+    let board = std.sync.Mutex.new(Board { keyboard: .None, out: Output.new() })
+    let saved = std.sync.Mutex.new(Saved { lighting: 0, oled: 0 })
+    let render = Bell { fd: bell.borrow().raw_fd() }
+    let input = std.sync.Channel.new<u8>(1)
+    run_threads(Shared { state, board, saved, store, render, input }, unix, tcp, stop, move stop_end)
+
+    let _ = std.sync.Mutex.into_inner(move state)
+    let Board { keyboard, out: _ } = std.sync.Mutex.into_inner(move board)
+    if move keyboard is .Some(kb) { kb.close() }
+    let _ = std.sync.Mutex.into_inner(move saved)
+    std.sync.Channel.release(move input)
+}
+
+/// Run every thread, and end them all once a signal arrives.
+///
+/// The render loop runs on the calling thread, not in a task, so that the task
+/// pool rests while nobody uses the API (see `Bell`).
+priv fn run_threads(s: Shared, unix: std.os.Fd, tcp: Option<std.os.Fd>, stop: std.os.Fd, move stop_end: std.os.Fd) needs { DaemonIo, std.sys.Signals, std.tasks.Tasks } {
+    scope {
+        let input = fork { run_input(s) }
+        let on_unix = fork { serve_listener(s, unix, stop) }
+        let on_tcp = fork { if tcp is .Some(fd) { serve_listener(s, fd, stop) } }
+        let on_signal = fork {
+            await_signal()
+            s.stop()
+        }
+        // Forking put this thread to work in the pool, and joining takes it
+        // out again. Left in, it would keep the pool's monitor busy.
+        std.tasks.Task.join_ok(fork {})
+
+        run_render(s)
+        std.sys.Net.close_quiet(move stop_end)
+        std.tasks.Task.join_ok(move on_signal)
+        std.tasks.Task.join_ok(move on_unix)
+        std.tasks.Task.join_ok(move on_tcp)
+        std.tasks.Task.join_ok(move input)
+    }
+}
+
+/// Wait for SIGTERM or SIGINT. A watcher belongs to the thread that opened it,
+/// so this opens a second one; `serve` blocked the signals before any thread
+/// started, which keeps an early one pending until then.
+priv fn await_signal() needs { std.sys.Signals, std.Log } {
+    try {
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let _ = std.sys.Signals.wait(signals, .None)?
+        std.Log.info("shutting down")
+    } catch { e => std.Log.error("shutting down, cannot wait for signals: ${e}") }
+}
+
+/// Answer requests on one socket with eight threads, so that slow requests
+/// and stalled clients do not hold up the others.
+priv fn serve_listener(s: Shared, listener: std.os.Fd, stop: std.os.Fd) needs { DaemonIo, std.tasks.Tasks } {
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => std.Log.error("cannot serve requests: ${e}") }
+    scope {
+        let a = fork { serve_with_four(s, listener, stop) }
+        serve_with_four(s, listener, stop)
+        std.tasks.Task.join_ok(move a)
+    }
+}
+
+priv fn serve_with_four(s: Shared, listener: std.os.Fd, stop: std.os.Fd) needs { DaemonIo, std.tasks.Tasks } {
+    scope {
+        let a = fork { serve_requests(s, listener, stop) }
+        let b = fork { serve_requests(s, listener, stop) }
+        let c = fork { serve_requests(s, listener, stop) }
+        serve_requests(s, listener, stop)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+}

@@ -1,0 +1,230 @@
+namespace apexkb_blood
+
+// The HTTP/1.1 the daemon needs: one request per connection, with JSON
+// replies. A few workers share each listening socket.
+
+/// Longest request line and headers.
+priv const MAX_HEAD: u64 = 16384
+/// Longest wait for a request's head. It is short because a browser may open
+/// connections it does not use yet, and each one holds up a worker.
+priv const HEAD_TIMEOUT: u64 = 1_000_000_000
+/// Longest wait for the rest of a request.
+priv const REQUEST_TIMEOUT: u64 = 10_000_000_000
+/// Largest body most endpoints take.
+priv const MAX_BODY: u64 = 2 << 20
+priv const MAX_IMAGE: u64 = 32 << 20
+
+pub struct Request {
+    method: str,
+    /// Still percent-encoded, without the query.
+    path: str,
+    query: str,
+    content_type: str,
+    body: Vec<u8>,
+}
+
+/// A failed request: the HTTP status, and the `error` text of the reply.
+pub struct ApiError { status: u64, why: str }
+
+pub fn bad_request(why: str) -> ApiError { ApiError { status: 400, why: why.clone() } }
+
+/// The parts of a request's head that matter here.
+priv struct Head { request: Request, body_len: u64, wants_continue: bool }
+
+/// Parse the head, without the empty line that ends it.
+priv fn parse_head(text: str) -> Head fails { ApiError } {
+    let words: Vec<str> = []
+    let head = Head { request: Request { method: "", path: "", query: "", content_type: "", body: [] }, body_len: 0, wants_continue: false }
+    let first: bool = true
+    for line in text.split("\r\n") {
+        if first {
+            first = false
+            for w in line.split(" ") { words.push(w.clone()) }
+            if words.len() != 3 || !words[2].starts_with("HTTP/1.") || !words[1].starts_with("/") { fail bad_request("not an HTTP/1.1 request") }
+            continue
+        }
+        let colon: u64 = line.find(":") ?? fail bad_request("malformed header")
+        let value: str = line[colon + 1..line.len].trim().clone()
+        match lower_ascii(line[0..colon]) {
+            "content-type" => head.request.content_type = value,
+            "content-length" => head.body_len = std.num.parse_u64(value) ?? fail bad_request("bad Content-Length"),
+            "transfer-encoding" => fail ApiError { status: 501, why: "send the body with a Content-Length" },
+            "expect" => head.wants_continue = lower_ascii(value) == "100-continue",
+            _ => {}
+        }
+    }
+    head.request.method = words[0].clone()
+    let target: str = words[1].clone()
+    let mark: u64 = target.find("?") ?? target.len
+    head.request.path = target[0..mark].clone()
+    if mark < target.len { head.request.query = target[mark + 1..target.len].clone() }
+    head
+}
+
+/// Largest body `path` takes.
+priv fn body_limit(path: str) -> u64 {
+    let slot: bool = path.starts_with("/v1/onboard/slots/")
+    if path == "/v1/oled/image" || (slot && path.ends_with("/oled")) { return MAX_IMAGE }
+    if slot && (path.rfind("/") ?? 0) == 17 { REGION_LEN } else { MAX_BODY }
+}
+
+/// Where the empty line after the head starts, looking from `from` on.
+pub fn head_end(b: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 4 <= b.len {
+        if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Why a request got no reply: the client left, stalled or the socket failed.
+pub struct Dropped {}
+
+/// A connection between a client and the daemon, and the poller that waits
+/// for it.
+pub linear struct Peer { fd: std.os.Fd, poller: std.sys.Poller, deadline: u64 }
+
+pub fn Peer.hang_up(move c: Peer) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.close(mut c.poller) ?? ()
+    let Peer { fd, poller: _, deadline: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Read more bytes from the other end.
+pub fn Peer.fill(mut c: Peer, mut into: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Dropped } {
+    let events: Vec<std.sys.PollEvent> = []
+    let left: u64 = ns_since(std.sys.Clock.now(), c.deadline)
+    if left == 0 { fail Dropped {} }
+    let ready: u64 = std.sys.Poll.wait(mut c.poller, mut events, .Some(left)) ?? fail Dropped {}
+    if ready == 0 { fail Dropped {} }
+    let got: u64 = std.sys.Net.recv_upto(c.fd, mut into, 65536) ?? fail Dropped {}
+    if got == 0 { fail Dropped {} }
+}
+
+priv fn Peer.read_request(mut c: Peer) -> Request needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError, Dropped } {
+    let buf = std.bytes.Bytes.new()
+    let searched: u64 = 0
+    let end: u64 = loop {
+        let found = head_end(buf.view_of(), searched)
+        if (found ?? buf.len()) > MAX_HEAD { fail ApiError { status: 431, why: "request headers are too long" } }
+        if found is .Some(at) { break at }
+        searched = if buf.len() > 3 { buf.len() - 3 } else { 0 }
+        c.fill(mut buf)?
+    }
+    c.deadline = std.sys.Clock.now() + REQUEST_TIMEOUT
+    let head = parse_head(std.text.from_utf8_lossy(buf.view_of()[0..end]))?
+    if head.body_len > body_limit(head.request.path) {
+        fail ApiError { status: 413, why: "the request body is too large" }
+    }
+    if head.wants_continue { std.sys.Net.send(c.fd, "HTTP/1.1 100 Continue\r\n\r\n") ?? fail Dropped {} }
+    let total: u64 = end + 4 + head.body_len
+    while buf.len() < total { c.fill(mut buf)? }
+    head.request.body = buf.view_of()[end + 4..total].to_vec()
+    head.request
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    }
+}
+
+priv fn reply_text(status: u64, body: str, with_body: bool) -> str {
+    let out: str = "HTTP/1.1 ${status} ${reason(status)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len}\r\nconnection: close\r\n\r\n"
+    if with_body { out.push(body) }
+    out
+}
+
+/// Answer the one request a client sends.
+priv fn answer(s: Shared, mut c: Peer) needs { DaemonIo } {
+    let with_body: bool = true
+    let status: u64 = 200
+    let body: str = try {
+        let request = c.read_request()?
+        if request.method == "HEAD" {
+            with_body = false
+            request.method = "GET"
+        }
+        json_sorted(handle(s, request)?).encode()
+    } catch {
+        Dropped {} => return,
+        ApiError { status: code, why } => {
+            status = code
+            jobj([("error", jstr(why))]).encode()
+        }
+    }
+    let _ = try std.sys.Net.send(c.fd, reply_text(status, body, with_body))
+    // Closing with unread input would reset the connection and could lose
+    // the reply, so let the client finish first.
+    if status == 413 || status == 431 {
+        let _ = try std.sys.Net.shutdown_write(c.fd)
+        let rest = std.bytes.Bytes.new()
+        loop {
+            rest.clear()
+            c.fill(mut rest) ?? break
+        }
+    }
+}
+
+/// Answer clients of `listener`, one at a time, until `stop` closes.
+/// `listener` must not block, since other workers wait on it too.
+pub fn serve_requests(s: Shared, listener: std.os.Fd, stop: std.os.Fd) needs { DaemonIo } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, stop.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        while !s.is_stopping() {
+            events.clear()
+            let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+            for e in events { if e.token.raw == 0 { serve_client(s, listener) } }
+        }
+    } catch { e => std.Log.error("cannot serve requests: ${e}") }
+}
+
+priv fn serve_client(s: Shared, listener: std.os.Fd) needs { DaemonIo } {
+    // Another worker may have been faster. This accepts TCP clients too;
+    // `std.sys.Net.accept` sets options that Unix sockets refuse.
+    let fd = std.os.unix_accept(listener) ?? return
+    let poller = std.sys.Poll.open() ?? {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let c = Peer { fd: move fd, poller: move poller, deadline: std.sys.Clock.now() + HEAD_TIMEOUT }
+    answer(s, mut c)
+    Peer.hang_up(move c)
+}
+
+test "request heads" {
+    let h = parse_head("PUT /v1/x%20y?form=tkl HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\ncontent-length:  12\r\nExpect: 100-Continue")?
+    assert h.request.method == "PUT" && h.request.path == "/v1/x%20y" && h.request.query == "form=tkl"
+    assert h.request.content_type == "application/json" && h.body_len == 12 && h.wants_continue
+    for bad in ["", "GET /", "GET / HTTP/2", "GET x HTTP/1.1", "GET / HTTP/1.1\r\nnope", "GET / HTTP/1.1\r\ncontent-length: -1"] {
+        assert try { let _ = parse_head(bad)?; false } catch { ApiError { status, .. } => status == 400 }
+    }
+}
+
+test "request ends" {
+    assert head_end("GET / HTTP/1.1\r\n\r\nbody", 0) == .Some(14)
+    assert head_end("GET / HTTP/1.1\r\n\r", 0) is .None
+}
+
+test "body limits" {
+    assert body_limit("/v1/oled/image") == MAX_IMAGE
+    assert body_limit("/v1/onboard/slots/1/oled") == MAX_IMAGE
+    assert body_limit("/v1/onboard/slots/1") == REGION_LEN
+    assert body_limit("/v1/onboard/slots/1/name") == MAX_BODY
+}

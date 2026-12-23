@@ -1,0 +1,399 @@
+namespace apexkb_blood
+
+// Command line parsing, driven by the table in spec.blood.
+
+/// A valid command line.
+pub struct Parsed {
+    /// The command, such as `oled text`.
+    command: str,
+    priv values: Vec<(str, str)>,
+}
+
+/// The command line asks for help or is wrong: print `text` and exit.
+pub struct Stop { text: str, code: u8 }
+
+/// The value given for an option or argument, or its default. The last one
+/// counts, since `--socket` can be given on several levels.
+pub fn Parsed.get(p: Parsed, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in p.values { if k == name { found = .Some(v.clone()) } }
+    found
+}
+
+pub fn Parsed.text(p: Parsed, name: str) -> str { p.get(name) ?? "" }
+pub fn Parsed.has(p: Parsed, name: str) -> bool { p.get(name) is .Some }
+
+/// Every value of an argument that takes several.
+pub fn Parsed.all(p: Parsed, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in p.values { if k == name { out.push(v.clone()) } }
+    out
+}
+
+/// The parser's place in the command line.
+priv struct Parser {
+    command: Command,
+    path: str,
+    values: Vec<(str, str)>,
+    /// Names of the options and arguments given to `command` itself.
+    given: Vec<str>,
+    /// Positional arguments taken so far.
+    taken: u64,
+    /// `--` was seen, so the rest are positional.
+    plain: bool,
+}
+
+priv fn wrong(why: str, usage: str) -> Stop {
+    let text: str = "error: ${why}\n"
+    if usage.len > 0 { text.push("\n${usage}\n") }
+    text.push("\nFor more information, try '--help'.\n")
+    Stop { text, code: 2 }
+}
+
+priv fn Parser.usage(p: Parser) -> str { p.command.usage(p.path, "[OPTIONS]") }
+
+/// Usage that shows one option in particular.
+priv fn Parser.usage_with(p: Parser, a: Arg) -> str { p.command.usage(p.path, a.shown()) }
+
+/// `--help` and `--version` as options, for messages about them.
+priv fn builtin_args() -> Vec<Arg> { [Arg { name: "help", short: "h", kind: .Flag }, Arg { name: "version", short: "V", kind: .Flag }] }
+
+/// Every option the current command takes.
+priv fn Parser.options(p: Parser) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    for a in p.command.args { if !a.positional { out.push(a.clone()) } }
+    for a in builtin_args() { out.push(a.clone()) }
+    for a in global_args() { out.push(a.clone()) }
+    out
+}
+
+/// The option called `name`, or with the letter `name` if `short`.
+priv fn Parser.option(p: Parser, name: str, short: bool) -> Option<Arg> {
+    for a in p.options() { if (if short { a.short == name } else { a.name == name }) { return .Some(a.clone()) } }
+    .None
+}
+
+/// How alike two words are, from 0 to 1 (Jaro similarity).
+priv fn likeness(a: str, b: str) -> f64 {
+    if a.len == 0 || b.len == 0 { return 0.0 }
+    let reach: u64 = std.num.max(std.num.max(a.len, b.len) / 2, 1) - 1
+    let used: Vec<bool> = []
+    for _ in 0..b.len { used.push(false) }
+    let matched: Vec<u8> = []
+    for i in 0..a.len {
+        let from: u64 = if i > reach { i - reach } else { 0 }
+        for j in from..std.num.min(i + reach + 1, b.len) {
+            if !used[j] && a.byte(i) == b.byte(j) {
+                used[j] = true
+                matched.push(a.byte(i))
+                break
+            }
+        }
+    }
+    if matched.is_empty() { return 0.0 }
+    let at: u64 = 0
+    let moved: u64 = 0
+    for j in 0..b.len {
+        if used[j] {
+            if matched[at] != b.byte(j) { moved += 1 }
+            at += 1
+        }
+    }
+    let m: f64 = matched.len().to_f64()
+    (m / a.len.to_f64() + m / b.len.to_f64() + (m - (moved / 2).to_f64()) / m) / 3.0
+}
+
+/// The name most like a mistyped one, if any is close.
+priv fn closest(got: str, names: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let score: f64 = 0.7
+    for n in names {
+        let s: f64 = likeness(got, n)
+        if s > score {
+            score = s
+            best = .Some(n.clone())
+        }
+    }
+    best
+}
+
+priv fn Parser.unknown_option(p: Parser, got: str) -> Stop {
+    let why: str = "unexpected argument '${got}' found"
+    if got.starts_with("--") {
+        let names: Vec<str> = []
+        for a in p.options() { names.push(a.name.clone()) }
+        if closest(got[2..got.len], names) is .Some(name) && p.option(name, false) is .Some(a) {
+            return wrong("${why}\n\n  tip: a similar argument exists: '--${name}'", p.usage_with(a))
+        }
+    }
+    let takes_values: bool = false
+    for a in p.command.args { if a.positional { takes_values = true } }
+    if takes_values { why.push("\n\n  tip: to pass '${got}' as a value, use '-- ${got}'") }
+    wrong(why, p.usage())
+}
+
+/// Check a value against what the argument accepts.
+priv fn check_value(a: Arg, value: str) fails { Stop } {
+    let because: str = "invalid value '${value}' for '${a.shown()}'"
+    match a.kind {
+        .Flag | .Text => {}
+        .Path => if value.len == 0 { fail no_value(a) },
+        .Int { max } => if int_problem(value, max) is .Some(why) { fail wrong("${because}: ${why}", "") },
+        .Float => {
+            if value.len == 0 { fail wrong("${because}: cannot parse float from empty string", "") }
+            let _ = std.num.parse_f32(value) ?? fail wrong("${because}: invalid float literal", "")
+        },
+        .Address => { let _ = std.sys.SocketAddr.parse(value) ?? fail wrong("${because}: invalid socket address syntax", "") },
+        .OneOf { names } => {
+            if value.len == 0 { fail no_value(a) }
+            let known: Vec<str> = []
+            for n in names.split(", ") { known.push(n.clone()) }
+            for n in known { if n == value { return } }
+            let text: str = "${because}\n  ${a.choices() ?? ""}"
+            if closest(value, known) is .Some(n) { text.push("\n\n  tip: a similar value exists: '${n}'") }
+            fail wrong(text, "")
+        },
+    }
+}
+
+priv fn int_problem(value: str, max: u64) -> Option<str> {
+    if value.len == 0 { return .Some("cannot parse integer from empty string") }
+    let wide: bool = max > 0xFFFF_FFFF
+    let from: u64 = if value.starts_with("+") || (value.starts_with("-") && !wide) { 1 } else { 0 }
+    if from == value.len { return .Some("invalid digit found in string") }
+    for i in from..value.len {
+        let b: u8 = value.byte(i)
+        if b < '0' || b > '9' { return .Some("invalid digit found in string") }
+    }
+    let n: u64 = std.num.parse_u64(value[from..value.len]) ?? return .Some("number too large to fit in target type")
+    if n > max || value.starts_with("-") { .Some("${value} is not in 0..=${max}") } else { .None }
+}
+
+priv fn no_value(a: Arg) -> Stop {
+    let why: str = "a value is required for '${a.shown()}' but none was supplied"
+    if a.choices() is .Some(c) { why.push("\n  ${c}") }
+    wrong(why, "")
+}
+
+/// Record an option.
+priv fn Parser.give(mut p: Parser, a: Arg, value: str) fails { Stop } {
+    check_value(a, value)?
+    for g in p.given { if g == a.name { fail wrong("the argument '${a.shown()}' cannot be used multiple times", p.usage()) } }
+    for other in p.command.args {
+        let clash: bool = a.conflicts == other.name || other.conflicts == a.name
+        if clash { for g in p.given { if g == other.name { fail wrong("the argument '${other.shown()}' cannot be used with '${a.shown()}'", p.usage_with(other)) } } }
+    }
+    p.given.push(a.name.clone())
+    p.values.push((a.name.clone(), value.clone()))
+}
+
+/// `--help` and `--version` answer at once.
+priv fn Parser.builtin(p: Parser, a: Arg, long: bool) -> Option<Stop> {
+    if a.name == "help" { return .Some(Stop { text: p.command.help(p.path, long), code: 0 }) }
+    if a.name == "version" { return .Some(Stop { text: "${join_words(split_words(p.path), "-")} ${VERSION}\n", code: 0 }) }
+    .None
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") { out.push(w.clone()) }
+    out
+}
+
+/// The value after an option that needs one: the next argument, unless that
+/// is an option itself.
+priv fn Parser.next_value(p: Parser, a: Arg, args: Vec<str>, at: u64) -> str fails { Stop } {
+    if at >= args.len() { fail no_value(a) }
+    let next: str = args[at].clone()
+    if !next.starts_with("-") || next == "-" { return next }
+    if next == "--" { fail no_value(a) }
+    let long: bool = next.starts_with("--")
+    let name: str = if long { next[2..next.find("=") ?? next.len].clone() } else { next[1..2].clone() }
+    if p.option(name, !long) is .Some { fail no_value(a) }
+    fail p.unknown_option(if long { "--${name}" } else { "-${name}" })
+}
+
+/// Take `--name`, `--name value` or `--name=value`; returns how many
+/// arguments that used.
+priv fn Parser.long_option(mut p: Parser, args: Vec<str>, at: u64) -> u64 fails { Stop } {
+    let word: str = args[at].clone()
+    let eq: Option<u64> = try { .Some(word.find("=")?) } catch { _ => .None }
+    let name: str = word[2..eq ?? word.len].clone()
+    let a: Arg = p.option(name, false) ?? fail p.unknown_option("--${name}")
+    if a.kind is .Flag {
+        if eq is .Some(e) { fail wrong("unexpected value '${word[e + 1..word.len]}' for '--${name}' found; no more were expected", p.usage_with(a)) }
+        if p.builtin(a, true) is .Some(stop) { fail stop }
+        p.give(a, "")?
+        return 1
+    }
+    if eq is .Some(e) {
+        p.give(a, word[e + 1..word.len].clone())?
+        return 1
+    }
+    let value: str = p.next_value(a, args, at + 1)?
+    p.give(a, value)?
+    2
+}
+
+/// Take `-x`, `-xy`, `-x value`, `-xvalue` or `-x=value`.
+priv fn Parser.short_options(mut p: Parser, args: Vec<str>, at: u64) -> u64 fails { Stop } {
+    let word: str = args[at].clone()
+    let i: u64 = 1
+    while i < word.len {
+        // Keep multi-byte characters whole in the error.
+        let end: u64 = i + 1
+        while end < word.len && (word.byte(end) & 0xC0) == 0x80 { end += 1 }
+        let letter: str = word[i..end].clone()
+        let a: Arg = p.option(letter, true) ?? fail p.unknown_option("-${letter}")
+        i = end
+        if a.kind is .Flag {
+            if p.builtin(a, false) is .Some(stop) { fail stop }
+            p.give(a, "")?
+            continue
+        }
+        if i == word.len {
+            let value: str = p.next_value(a, args, at + 1)?
+            p.give(a, value)?
+            return 2
+        }
+        if word.byte(i) == '=' { i += 1 }
+        p.give(a, word[i..word.len].clone())?
+        return 1
+    }
+    1
+}
+
+/// Take a positional argument.
+priv fn Parser.positional(mut p: Parser, value: str) fails { Stop } {
+    let slot: u64 = 0
+    let target: Option<Arg> = .None
+    for a in p.command.args {
+        if !a.positional { continue }
+        if slot == p.taken || (a.many && slot < p.taken) { target = .Some(a.clone()) }
+        slot += 1
+    }
+    let .Some(a) = target else {
+        let why: str = "unexpected argument '${value}' found"
+        if p.plain && p.command.sub(value) is .Some { why.push("\n\n  tip: subcommand '${value}' exists; to use it, remove the '--' before it") }
+        fail wrong(why, p.usage())
+    }
+    check_value(a, value)?
+    p.taken += 1
+    p.values.push((a.name.clone(), value.clone()))
+}
+
+priv fn Command.sub(c: Command, name: str) -> Option<Command> {
+    for s in c.subs { if s.name == name || (s.alias.len > 0 && s.alias == name) { return .Some(s.clone()) } }
+    .None
+}
+
+/// Go on to the subcommand `name`.
+priv fn Parser.enter(mut p: Parser, name: str) fails { Stop } {
+    let sub: Command = p.command.sub(name) ?? {
+        let names: Vec<str> = []
+        for s in p.command.subs { names.push(s.name.clone()) }
+        names.push("help")
+        let why: str = "unrecognized subcommand '${name}'"
+        if closest(name, names) is .Some(n) { why.push("\n\n  tip: a similar subcommand exists: '${n}'") }
+        fail wrong(why, p.usage())
+    }
+    p.path.push(" ${sub.name}")
+    p.command = sub
+    p.given = []
+    p.taken = 0
+}
+
+/// Check that nothing is missing at the end.
+priv fn Parser.finish(p: Parser) -> Parsed fails { Stop } {
+    let bare: bool = p.given.is_empty() && p.taken == 0
+    if bare && p.command.help_if_empty { fail Stop { text: p.command.help(p.path, false), code: 2 } }
+    if !p.command.subs.is_empty() && !p.command.runs_alone {
+        let names: Vec<str> = []
+        for s in p.command.subs { names.push(s.name.clone()) }
+        names.push("help")
+        fail wrong("'${p.path}' requires a subcommand but one was not provided\n  [subcommands: ${join_words(names, ", ")}]", p.usage())
+    }
+    let missing: str = ""
+    let slot: u64 = 0
+    let values: Vec<(str, str)> = []
+    for a in p.command.args {
+        if a.positional {
+            if slot >= p.taken && !a.optional { missing.push("\n  ${a.shown()}") }
+            if a.many && p.taken > slot && p.taken - slot < a.least {
+                fail wrong("${a.least} values required by '${a.shown()}'; only ${p.taken - slot} was provided", p.usage())
+            }
+            slot += 1
+        } else if a.default.len > 0 {
+            values.push((a.name.clone(), a.default.clone()))
+        }
+    }
+    if missing.len > 0 {
+        let used: Vec<str> = []
+        for a in p.command.args { for g in p.given { if g == a.name { used.push(a.shown()) } } }
+        fail wrong("the following required arguments were not provided:${missing}", p.command.usage(p.path, join_words(used, " ")))
+    }
+    for v in p.values { values.push(v.clone()) }
+    let command: str = if p.path.len > 7 { p.path[7..p.path.len].clone() } else { "" }
+    Parsed { command, values }
+}
+
+/// Parse the arguments after the program's name.
+pub fn parse_args(args: Vec<str>) -> Parsed fails { Stop } {
+    let p = Parser { command: cli(), path: "apexkb", values: [], given: [], taken: 0, plain: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let word: str = args[i].clone()
+        if !p.plain && word == "--" {
+            p.plain = true
+            i += 1
+        } else if !p.plain && word.starts_with("--") {
+            i += p.long_option(args, i)?
+        } else if !p.plain && word.starts_with("-") && word.len > 1 {
+            i += p.short_options(args, i)?
+        } else if !p.command.subs.is_empty() && !(p.plain && p.command.sub(word) is .Some) {
+            i += 1
+            if word == "help" {
+                while i < args.len() {
+                    p.enter(args[i])?
+                    i += 1
+                }
+                fail Stop { text: p.command.help(p.path, true), code: 0 }
+            }
+            p.enter(word)?
+        } else {
+            p.positional(word)?
+            i += 1
+        }
+    }
+    p.finish()?
+}
+
+test "options and arguments" {
+    let p = parse_args(["--socket", "/a", "effect", "wave", "-p2500", "--direction=left", "-c", "red", "--socket", "/b", "--json"])?
+    assert p.command == "effect" && p.text("name") == "wave" && p.text("period-ms") == "2500"
+    assert p.text("direction") == "left" && p.text("color") == "red" && p.text("socket") == "/b"
+    assert p.has("json") && !p.has("from")
+}
+
+test "defaults, words and aliases" {
+    let p = parse_args(["oled", "text", "a", "--", "-b", "--json"])?
+    assert p.command == "oled text" && p.text("align") == "center" && p.all("text") == ["a", "-b", "--json"]
+    let q = parse_args(["onboard", "slot", "2"])?
+    assert q.command == "onboard select" && q.text("slot") == "2"
+    assert parse_args(["onboard"])?.command == "onboard"
+}
+
+priv fn stop_code(args: Vec<str>) -> u8 { try { let _ = parse_args(args)?; 99 } catch { Stop { code, .. } => code } }
+
+test "help and mistakes" {
+    assert stop_code(["-h"]) == 0 && stop_code(["help", "oled", "text"]) == 0 && stop_code(["status", "-V"]) == 0
+    for bad in ["", "oled", "bogus", "status x", "fill", "fill a b", "effect nope", "brightness 256", "brightness -1", "set a", "flash a red -d", "update --check --force", "status --json --json", "daemon --tcp nope", "status --json=1", "effect wave -é"] {
+        let args: Vec<str> = if bad.len == 0 { [] } else { split_words(bad) }
+        assert stop_code(args) == 2
+    }
+}
+
+test "similar words" {
+    let names: Vec<str> = ["status", "set", "effect"]
+    assert closest("stats", names) == .Some("status") && closest("bogus", names) is .None && closest("", names) is .None
+}

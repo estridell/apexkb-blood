@@ -1,0 +1,41 @@
+namespace apexkb_blood
+
+// The daemon's log: one line per event on stderr, where the journal picks it up.
+
+/// Prints events at `least` and above; everything is off when it is `.None`.
+pub layer StderrLog(least: Option<std.log.Level>): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        if least is .Some(l) { level.severity() >= l.severity() } else { false }
+    }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if least is .Some(l) && level.severity() >= l.severity() {
+            std.sys.Stdio.eprintln(log_line(std.sys.Clock.wall(), level, msg))
+        }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn log_line(at: std.time.Timestamp, level: std.log.Level, msg: str) -> str {
+    let t = LocalTime { at: std.time.at_offset(at, 0), offset: 0, unix: 0 }
+    let name: str = match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" }
+    let line: str = strftime("%Y-%m-%dT%H:%M:%S%.6fZ", t) ?? ""
+    line.push(if name.len < 5 { "  " } else { " " })
+    line.push(name)
+    line.push(" ")
+    line.push(msg)
+    line
+}
+
+/// The level the `RUST_LOG` variable asks for, which the Rust daemon reads
+/// too. Only a plain level such as `debug` or `off` counts.
+pub fn log_level() -> Option<std.log.Level> needs { std.sys.Env } {
+    match lower_ascii(std.sys.Env.var("RUST_LOG") ?? "") {
+        "off" => .None,
+        "error" => .Some(.Error),
+        "warn" => .Some(.Warn),
+        "debug" => .Some(.Debug),
+        "trace" => .Some(.Trace),
+        _ => .Some(.Info),
+    }
+}

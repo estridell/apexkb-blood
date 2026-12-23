@@ -1,0 +1,25 @@
+namespace keys
+
+/// Hardware probe for key input: prints the presses and releases the keyboard
+/// reports for 10 seconds, as HID usages and key names.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { apexkb_blood.KeyboardError, apexkb_blood.IoFault } {
+    provide { std.os.Libc, apexkb_blood.Hid } { probe()? }
+}
+
+priv fn probe() needs { std.os.Libc, apexkb_blood.Hid, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { apexkb_blood.KeyboardError, apexkb_blood.IoFault } {
+    let kb = apexkb_blood.Keyboard.open()?
+    let control: str = kb.info.path.clone()
+    apexkb_blood.Keyboard.close(move kb)
+    let input = apexkb_blood.KeyInput.open(control)?
+    defer { apexkb_blood.KeyInput.close(move input) }
+    let _ = try std.sys.Stdio.write_out("reading key presses for 10 s, type something\n")
+    let end: u64 = apexkb_blood.now_ms() + 10_000
+    while apexkb_blood.now_ms() < end {
+        for e in apexkb_blood.KeyInput.read(mut input, 100)? {
+            let what: str = if e.down { "press  " } else { "release" }
+            let usage: str = ""
+            usage.push_hex_u64(e.key.to_u64(), 2)
+            let _ = try std.sys.Stdio.write_out("${what} 0x${usage} ${apexkb_blood.key_name(e.key)}\n")
+        }
+    }
+}

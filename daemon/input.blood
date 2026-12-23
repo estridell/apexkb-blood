@@ -1,0 +1,64 @@
+namespace apexkb_blood
+
+// The input thread: reads key presses for the reactive lighting layer.
+//
+// It opens the keyboard's key input interfaces only while a reactive layer
+// is on and a keyboard is connected, and closes them as soon as either
+// stops. Presses go straight into `State.presses` and are never logged.
+
+/// Longest wait for input before checking whether it is still wanted.
+priv const POLL_MS: u64 = 500
+priv const RETRY_EVERY: u64 = 2_000_000_000
+/// Longest sleep while no input is wanted, unless a wake comes first.
+priv const IDLE_WAIT: u64 = 60_000_000_000
+
+pub fn run_input(s: Shared) needs { std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.Log } {
+    let last_error: str = ""
+    while !s.is_stopping() {
+        let .Some(path) = s.wanted_input() else {
+            wait_for_wake(s.input, IDLE_WAIT)
+            continue
+        }
+        try {
+            let input = KeyInput.open(path)?
+            std.Log.info("reading key presses for reactive lighting")
+            last_error = ""
+            read_presses(s, mut input, path)
+            input.close()
+            // Fade out keys that were held when input stopped, since their
+            // releases will never arrive.
+            let now: u64 = std.sys.Clock.now()
+            s.state.with({ mut st => st.release_all(now) })
+            s.render.ring()
+            std.Log.info("stopped reading key presses")
+        } catch { IoFault { why } => {
+            if why != last_error { std.Log.warn("cannot read key presses: ${why}") }
+            last_error = why
+        } }
+        // Whether it failed or the keyboard went away, a new try right now
+        // would most likely fail the same way.
+        if s.wanted_input() is .Some(_) { wait_for_wake(s.input, RETRY_EVERY) }
+    }
+}
+
+/// The control node of the keyboard to read presses from, while a reactive
+/// layer wants them.
+priv fn Shared.wanted_input(s: Shared) -> Option<str> {
+    s.state.with({ mut st =>
+        if !st.settings.lighting.reactive.is_on() { .None } else if st.device is .Some(d) { .Some(d.path.clone()) } else { .None }
+    })
+}
+
+/// Feed presses to the state until input fails or is no longer wanted.
+priv fn read_presses(s: Shared, mut input: KeyInput, path: str) needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.Log } {
+    while !s.is_stopping() && s.wanted_input() == .Some(path.clone()) {
+        let events = try { input.read(POLL_MS)? } catch { IoFault { why } => {
+            std.Log.debug("key input closed: ${why}")
+            return
+        } }
+        if events.len() == 0 { continue }
+        let now: u64 = std.sys.Clock.now()
+        s.state.with({ mut st => for e in events { if e.down { st.press(e.key, now) } else { st.release(e.key, now) } } })
+        s.render.ring()
+    }
+}

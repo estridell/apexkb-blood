@@ -1,0 +1,7 @@
+Package {
+    name: "keys"
+    entry: "keys.main"
+    // Opens the keyboard itself, as the daemon does.
+    ffi: Ffi { symbols: ["ioctl"] }
+    deps: [Dep { name: "apexkb_blood", source: .Path { path: "../.." } }]
+}

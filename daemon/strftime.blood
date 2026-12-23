@@ -1,0 +1,272 @@
+namespace apexkb_blood
+
+// strftime formatting for the OLED clock. Accepts the specifiers that chrono documents
+// (https://docs.rs/chrono/latest/chrono/format/strftime/), with its padding modifiers
+// `%-d`, `%_d` and `%0d`.
+
+/// A strftime format with a specifier nobody knows, or one cut short.
+pub struct BadFormat { format: str }
+
+/// A moment in local time, and how far that zone is from UTC in seconds.
+@derive(Copy)
+pub struct LocalTime { at: std.time.DateTime, offset: i64, unix: i64 }
+
+pub fn local_now() -> LocalTime needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset: i64 = std.sys.Clock.zone_offset(now) ?? 0
+    LocalTime { at: std.time.at_offset(now, offset), offset, unix: std.i64.div_floor(now.ns, 1_000_000_000i64) }
+}
+
+priv enum Pad { Zero, Space, None }
+
+priv fn put_number(mut out: str, n: i64, width: u64, pad: Pad) {
+    let text: str = "${if n < 0 { -n } else { n }}"
+    if n < 0 { out.push("-") }
+    if !(pad is .None) {
+        for _ in text.len..std.num.max(width, text.len) { out.push(if pad is .Zero { "0" } else { " " }) }
+    }
+    out.push(text)
+}
+
+/// A zone offset: `+01`, then `:00` and more fields if `fields` asks for them.
+priv fn put_offset(mut out: str, offset: i64, sep: str, fields: u64) {
+    let s: i64 = if offset < 0 { -offset } else { offset }
+    out.push(if offset < 0 { "-" } else { "+" })
+    put_number(mut out, s / 3600, 2, .Zero)
+    if fields > 1 {
+        out.push(sep)
+        put_number(mut out, s / 60 % 60, 2, .Zero)
+    }
+    if fields > 2 {
+        out.push(sep)
+        put_number(mut out, s % 60, 2, .Zero)
+    }
+}
+
+/// `.` and as many groups of three digits as the fraction needs; nothing for
+/// a whole second.
+priv fn put_fraction(mut out: str, nano: i64) {
+    if nano == 0 { return }
+    out.push(".")
+    if nano % 1_000_000 == 0 {
+        put_number(mut out, nano / 1_000_000, 3, .Zero)
+    } else if nano % 1000 == 0 {
+        put_number(mut out, nano / 1000, 6, .Zero)
+    } else {
+        put_number(mut out, nano, 9, .Zero)
+    }
+}
+
+/// Year and week number under ISO 8601, where week 1 holds the year's first
+/// Thursday. `day` counts from January 1 = 0 and `monday` from Monday = 0.
+priv fn iso_week(year: i64, day: i64, monday: i64) -> (i64, i64) {
+    let week: i64 = (day - monday + 10) / 7
+    if week < 1 { return (year - 1, iso_weeks(year - 1)) }
+    if week > iso_weeks(year) { return (year + 1, 1) }
+    (year, week)
+}
+
+priv fn iso_weeks(year: i64) -> i64 {
+    if last_weekday(year) == 4 || last_weekday(year - 1) == 3 { 53 } else { 52 }
+}
+
+/// Day of the week of December 31, from Sunday = 0.
+priv fn last_weekday(year: i64) -> i64 { (year + year / 4 - year / 100 + year / 400) % 7 }
+
+/// `t` written as `format` says.
+pub fn strftime(format: str, t: LocalTime) -> str fails { BadFormat } {
+    let out: str = ""
+    let f: [u8] = format
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < f.len {
+        if f[i] != '%' {
+            i += 1
+            continue
+        }
+        out.push(format[from..i])
+        let used: u64 = put_spec(mut out, f[i + 1..f.len], t) ?? fail BadFormat { format: format.clone() }
+        i += 1 + used
+        from = i
+    }
+    out.push(format[from..f.len])
+    out
+}
+
+/// Write the specifier at the start of `spec` (the text after a `%`) and
+/// return its length, or `.None` if there is no such specifier.
+priv fn put_spec(mut out: str, spec: [u8], t: LocalTime) -> Option<u64> {
+    if spec.len == 0 { return .None }
+    let c: u8 = spec[0]
+    if c == '-' || c == '_' || c == '0' {
+        if spec.len < 2 { return .None }
+        let pad: Pad = if c == '-' { .None } else if c == '_' { .Space } else { .Zero }
+        let .Some((n, width, _)) = number_for(spec[1], t) else { return .None }
+        put_number(mut out, n, width, pad)
+        return .Some(2)
+    }
+    if number_for(c, t) is .Some((n, width, pad)) {
+        put_number(mut out, n, width, pad)
+        return .Some(1)
+    }
+    let nano: i64 = t.at.time.nano.to_i64()
+    if c == ':' {
+        let colons: u64 = 1
+        while colons < spec.len && spec[colons] == ':' { colons += 1 }
+        if colons > 3 || colons >= spec.len || spec[colons] != 'z' { return .None }
+        put_offset(mut out, t.offset, ":", if colons == 3 { 1 } else { colons + 1 })
+        return .Some(colons + 1)
+    }
+    if c == '.' {
+        if spec.len > 1 && spec[1] == 'f' {
+            put_fraction(mut out, nano)
+            return .Some(2)
+        }
+        if spec.len < 3 || spec[2] != 'f' { return .None }
+        let digits: u64 = put_digits(spec[1])?
+        out.push(".")
+        put_number(mut out, scaled(nano, digits), digits, .Zero)
+        return .Some(3)
+    }
+    if c == '3' || c == '6' || c == '9' {
+        if spec.len < 2 || spec[1] != 'f' { return .None }
+        let digits: u64 = put_digits(c)?
+        put_number(mut out, scaled(nano, digits), digits, .Zero)
+        return .Some(2)
+    }
+    let day = std.time.weekday(t.at.date)
+    match c {
+        '%' => out.push("%"),
+        'n' => out.push("\n"),
+        't' => out.push("\t"),
+        'A' => out.push(std.time.weekday_long(day)),
+        'a' => out.push(std.time.weekday_short(day)),
+        'B' => out.push(std.time.month_long(t.at.date.month)),
+        'b' | 'h' => out.push(std.time.month_short(t.at.date.month)),
+        'p' => out.push(if t.at.time.hour < 12 { "AM" } else { "PM" }),
+        'P' => out.push(if t.at.time.hour < 12 { "am" } else { "pm" }),
+        'z' => put_offset(mut out, t.offset, "", 2),
+        'Z' => put_offset(mut out, t.offset, ":", 2),
+        'D' | 'x' => put_all(mut out, "m/d/y", t),
+        'F' => put_all(mut out, "Y-m-d", t),
+        'R' => put_all(mut out, "H:M", t),
+        'T' | 'X' => put_all(mut out, "H:M:S", t),
+        'r' => put_all(mut out, "I:M:S p", t),
+        'v' => put_all(mut out, "e-b-Y", t),
+        'c' => put_all(mut out, "a b e H:M:S Y", t),
+        '+' => {
+            put_all(mut out, "Y-m-d", t)
+            out.push("T")
+            put_all(mut out, "H:M:S", t)
+            put_fraction(mut out, nano)
+            put_offset(mut out, t.offset, ":", 2)
+        }
+        _ => return .None,
+    }
+    .Some(1)
+}
+
+priv fn put_digits(c: u8) -> Option<u64> {
+    match c { '3' => .Some(3), '6' => .Some(6), '9' => .Some(9), _ => .None }
+}
+
+priv fn scaled(nano: i64, digits: u64) -> i64 {
+    if digits == 3 { nano / 1_000_000 } else if digits == 6 { nano / 1000 } else { nano }
+}
+
+/// Write each letter of `specs` as the specifier of that name, and
+/// everything else as it is.
+priv fn put_all(mut out: str, specs: str, t: LocalTime) {
+    let b: [u8] = specs
+    for i in 0..b.len {
+        if nibble(b[i]) is .None && !(b[i] >= 'A' && b[i] <= 'z') {
+            out.push(specs[i..i + 1])
+        } else {
+            let _ = put_spec(mut out, b[i..i + 1], t)
+        }
+    }
+}
+
+/// Value, width and default padding of a numeric specifier.
+priv fn number_for(c: u8, t: LocalTime) -> Option<(i64, u64, Pad)> {
+    let date = t.at.date
+    let year: i64 = date.year.to_i64()
+    let hour: i64 = t.at.time.hour.to_i64()
+    let hour12: i64 = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let first = std.time.Date { year: date.year, month: 1, day: 1 }
+    let yday: i64 = std.time.days_from_civil(date) - std.time.days_from_civil(first)
+    // 1970-01-01 was a Thursday.
+    let monday: i64 = std.i64.rem_floor(std.time.days_from_civil(date) + 3, 7i64)
+    let sunday: i64 = (monday + 1) % 7
+    let (iso_year, iso_wk) = iso_week(year, yday, monday)
+    match c {
+        'Y' => .Some((year, 4, .Zero)),
+        'C' => .Some((std.i64.div_floor(year, 100i64), 2, .Zero)),
+        'y' => .Some((std.i64.rem_floor(year, 100i64), 2, .Zero)),
+        'q' => .Some(((date.month.to_i64() - 1) / 3 + 1, 1, .None)),
+        'm' => .Some((date.month.to_i64(), 2, .Zero)),
+        'd' => .Some((date.day.to_i64(), 2, .Zero)),
+        'e' => .Some((date.day.to_i64(), 2, .Space)),
+        'H' => .Some((hour, 2, .Zero)),
+        'k' => .Some((hour, 2, .Space)),
+        'I' => .Some((hour12, 2, .Zero)),
+        'l' => .Some((hour12, 2, .Space)),
+        'M' => .Some((t.at.time.minute.to_i64(), 2, .Zero)),
+        'S' => .Some((t.at.time.second.to_i64(), 2, .Zero)),
+        'f' => .Some((t.at.time.nano.to_i64(), 9, .Zero)),
+        'j' => .Some((yday + 1, 3, .Zero)),
+        'U' => .Some(((yday - sunday + 7) / 7, 2, .Zero)),
+        'W' => .Some(((yday - monday + 7) / 7, 2, .Zero)),
+        'V' => .Some((iso_wk, 2, .Zero)),
+        'G' => .Some((iso_year, 4, .Zero)),
+        'g' => .Some((std.i64.rem_floor(iso_year, 100i64), 2, .Zero)),
+        'u' => .Some((monday + 1, 1, .None)),
+        'w' => .Some((sunday, 1, .None)),
+        's' => .Some((t.unix, 9, .None)),
+        _ => .None,
+    }
+}
+
+/// A fixed moment for tests: Wednesday 2026-12-23 09:05:07.012 at UTC+1.
+priv fn sample_time() -> LocalTime {
+    LocalTime {
+        at: std.time.DateTime {
+            date: std.time.Date { year: 2026, month: 12, day: 23 },
+            time: std.time.TimeOfDay { hour: 9, minute: 5, second: 7, nano: 12_000_000 },
+        },
+        offset: 3600,
+        unix: 1_798_013_107,
+    }
+}
+
+test "strftime matches chrono" {
+    let t = sample_time()
+    for (format, want) in STRFTIME_GOLDEN { assert strftime(format, t)? == want }
+}
+
+test "strftime refuses unknown specifiers" {
+    let t = sample_time()
+    for bad in ["%", "%Q", "%-A", "%.4f", "%:x", "a %", "%-", "%3", "%#z"] {
+        assert try { let _ = strftime(bad, t)?; false } catch { BadFormat { .. } => true }
+    }
+}
+
+/// Formats and what chrono 0.4.45 writes for `sample_time()`.
+priv const STRFTIME_GOLDEN: [(str, str); 16] = [
+    ("%A %a %B %b %h", "Wednesday Wed December Dec Dec"),
+    ("%C %Y %y %G %g", "20 2026 26 2026 26"),
+    ("%D|%x|%F|%v|%c|%r", "12/23/26|12/23/26|2026-12-23|23-Dec-2026|Wed Dec 23 09:05:07 2026|09:05:07 AM"),
+    ("%R %T %X", "09:05 09:05:07 09:05:07"),
+    ("%H %k %I %l %M %S %p %P", "09  9 09  9 05 07 AM am"),
+    ("%d %e %j %m %q %u %w", "23 23 357 12 4 3 3"),
+    ("%U %W %V", "51 51 52"),
+    ("%f %3f %6f %9f", "012000000 012 012000 012000000"),
+    ("%.f %.3f %.6f %.9f", ".012 .012 .012000 .012000000"),
+    ("%z %:z %::z %:::z %Z", "+0100 +01:00 +01:00:00 +01 +01:00"),
+    ("%+", "2026-12-23T09:05:07.012+01:00"),
+    ("%s", "1798013107"),
+    ("%% %n%t.", "% \n\t."),
+    ("%-d %_d %0e %-H %_H %-j %_m %-I", "23 23 23 9  9 357 12 9"),
+    ("plain é text", "plain é text"),
+    ("", ""),
+]

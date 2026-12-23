@@ -1,0 +1,21 @@
+namespace smoke
+
+/// Hardware smoke test: prints device info, lights WASD, writes the OLED, then
+/// hands lighting back to the keyboard.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { apexkb_blood.KeyboardError, apexkb_blood.UnknownKey } {
+    provide { std.os.Libc, apexkb_blood.Hid } { probe()? }
+}
+
+priv fn probe() needs { std.os.Libc, apexkb_blood.Hid, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { apexkb_blood.KeyboardError, apexkb_blood.UnknownKey } {
+    let kb = apexkb_blood.Keyboard.open()?
+    defer { apexkb_blood.Keyboard.close(move kb) }
+    let form = kb.info.model.form
+    let _ = try std.sys.Stdio.write_out("${kb.info.model.name} at ${kb.info.path}, firmware ${kb.info.firmware ?? "unknown"}\n")
+    let colors: Vec<apexkb_blood.KeyColor> = []
+    for key in apexkb_blood.resolve_keys("all", form)? { colors.push(apexkb_blood.KeyColor { key, color: apexkb_blood.rgb(0, 0, 40) }) }
+    for key in apexkb_blood.resolve_keys("wasd", form)? { colors.push(apexkb_blood.KeyColor { key, color: apexkb_blood.rgb(255, 0, 0) }) }
+    kb.set_colors(colors)?
+    kb.draw_oled(apexkb_blood.Frame.text("apexkb says hi", .Center))?
+    apexkb_blood.sleep_ms(4000)
+    kb.onboard_lighting()?
+}

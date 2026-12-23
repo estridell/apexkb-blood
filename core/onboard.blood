@@ -1,0 +1,595 @@
+namespace apexkb_blood
+
+// Onboard profiles: the five profile slots stored in the keyboard's flash.
+//
+// GG saves settings into these slots so they keep working with no software running. A slot holds
+// a name, key mappings, a second (META) layer of mappings, macros and an OLED image. Per-key
+// lighting is not in it; GG keeps that in a second family of files (`LIGHTING_FILE`) that nobody
+// has decoded yet.
+//
+// Prior art: the protocol and the payload layout come from steelseriesgg-rs
+// (https://github.com/Ven0m0/steelseriesgg-rs, MIT), which reverse-engineered them from USB
+// captures of GG and GG's own device specifications, and confirmed read, write and switch on an
+// Apex 7 (firmware 4.16.8, schema B). See its `docs/development/apex-7-gg-capture.md`. On an
+// Apex 7 TKL running firmware 4.1.0, a read returns schema A and every pull is answered with
+// `85 01`.
+//
+// Everything here is pure; `Keyboard` sends the frames.
+//
+// | Step | Report | Frame |
+// | --- | --- | --- |
+// | copy a file slice into the 1024-byte buffer | output | `85 00, file u16, offset u32, size u16`, answered `85 01` |
+// | read the buffer | feature (set, then get) | `83 00, buffer offset u16, size u16` |
+// | open a file for writing | output | `88 00, file u16`, answered `88 01` |
+// | write the buffer | feature | `03 00, buffer offset u16, size u16, data` |
+// | copy the buffer into the file | output | `05 00, file u16, offset u32, size u16`, answered `05 01` |
+// | commit | output | `EB, slot + 1` |
+// | switch to a slot | output | `89, slot + 1` |
+//
+// All values are little-endian.
+
+/// Number of profile slots. GG calls them Config 1-5; on the wire and in
+/// this file they are slots 0-4.
+pub const SLOTS: u8 = 5
+/// File id of the profile in slot 0; slot `n` is `PROFILE_FILE + n`.
+pub const PROFILE_FILE: u16 = 0x0201
+/// File id of what GG's specs call the lighting config of slot 0; slot `n`
+/// is `LIGHTING_FILE + n`. Its contents are unknown.
+pub const LIGHTING_FILE: u16 = 0x0301
+
+/// Size of the keyboard's transfer buffer, and of one pull or push.
+pub const BUFFER_LEN: u64 = 1024
+/// Bytes moved by one buffer read or write.
+pub const CHUNK_LEN: u64 = 512
+/// Bytes one write covers: GG's `profile_size`. The payload is padded with
+/// zeros up to this length.
+pub const REGION_LEN: u64 = 40960
+
+pub const CMD_BUFFER_WRITE: u8 = 0x03
+pub const CMD_PUSH: u8 = 0x05
+pub const CMD_BUFFER_READ: u8 = 0x83
+pub const CMD_PULL: u8 = 0x85
+pub const CMD_OPEN: u8 = 0x88
+pub const CMD_SELECT: u8 = 0x89
+pub const CMD_COMMIT: u8 = 0xEB
+/// Status byte of an accepted pull, open or push.
+pub const ACK_OK: u8 = 0x01
+
+priv const NAME_AT: u64 = 2
+/// Name field length, NUL terminator included.
+priv const NAME_LEN: u64 = 24
+priv const LIGHTING_AT: u64 = 27
+priv const META_KEY_AT: u64 = 84
+priv const MAPPINGS_AT: u64 = 85
+priv const META_MAPPINGS_AT: u64 = 735
+priv const MAPPING_LEN: u64 = 5
+priv const OLED_AT: u64 = 1385
+priv const MACROS_LEN: u64 = 9600
+priv const GUID_LEN: u64 = 16
+
+/// Function byte of a mapping that sends a key or combo.
+priv const FN_KEY: u8 = 0x51
+priv const FN_MEDIA: u8 = 0x61
+priv const FN_META: u8 = 0x62
+priv const FN_MACRO: u8 = 0x71
+
+/// GG's `device-offset-lookup-table` (via steelseriesgg-rs): the key code
+/// each mapping slot belongs to, `0xFF` for none. Codes are HID usages, the
+/// same as LED codes, except `0xF0` (the SteelSeries/fn key) and
+/// `0xF1`-`0xF8`, which carry the media and wheel bindings.
+priv const SLOT_KEYS: [u8; 128] = [
+    41, 53, 43, 57, 225, 224, 255, 255, 58, 30, 20, 4, 100, 227, 72, 97, 59, 31, 26, 22, 29, 226,
+    74, 87, 60, 32, 8, 7, 27, 255, 75, 92, 61, 33, 21, 9, 6, 139, 83, 93, 62, 34, 23, 10, 25, 44,
+    84, 94, 63, 35, 28, 11, 5, 138, 85, 133, 64, 36, 24, 13, 17, 136, 86, 89, 65, 37, 12, 14, 16,
+    255, 77, 90, 66, 38, 18, 15, 54, 230, 78, 91, 67, 39, 19, 51, 55, 231, 95, 99, 68, 45, 47, 52,
+    56, 240, 96, 88, 69, 46, 48, 50, 135, 228, 255, 255, 70, 137, 49, 40, 229, 80, 255, 255, 71,
+    42, 73, 76, 82, 81, 79, 98, 241, 242, 243, 244, 245, 246, 247, 248,
+]
+
+/// File id of a slot's profile.
+pub fn profile_file(slot: u8) -> u16 { PROFILE_FILE + slot.to_u16() }
+
+priv fn put_u16(mut buf: Vec<u8>, at: u64, v: u64) {
+    buf[at] = (v & 0xFF).to_u8()
+    buf[at + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn file_frame(cmd: u8, file: u16, offset: u64, len: u64) -> Vec<u8> {
+    let f = zeros(10)
+    f[0] = cmd
+    put_u16(mut f, 2, file.to_u64())
+    put_u16(mut f, 4, offset & 0xFFFF)
+    put_u16(mut f, 6, offset >> 16)
+    put_u16(mut f, 8, len)
+    output_report(f.view_of())
+}
+
+/// Copy `len` bytes of `file` from `offset` into the transfer buffer.
+pub fn pull_frame(file: u16, offset: u64, len: u64) -> Vec<u8> { file_frame(CMD_PULL, file, offset, len) }
+
+/// Ask for `len` bytes of the transfer buffer from `offset`. The answer is
+/// the next feature report read, with the data from byte 1.
+pub fn read_request(offset: u64, len: u64) -> Vec<u8> {
+    let buf = zeros(FEATURE_LEN + 1)
+    buf[1] = CMD_BUFFER_READ
+    put_u16(mut buf, 3, offset)
+    put_u16(mut buf, 5, len)
+    buf
+}
+
+/// Open `file` for writing.
+pub fn open_frame(file: u16) -> Vec<u8> {
+    let f = zeros(4)
+    f[0] = CMD_OPEN
+    put_u16(mut f, 2, file.to_u64())
+    output_report(f.view_of())
+}
+
+/// Write `data` (at most `CHUNK_LEN` bytes) into the transfer buffer at
+/// `offset`.
+pub fn buffer_write(offset: u64, data: [u8]) -> Vec<u8> requires data.len <= CHUNK_LEN {
+    let buf = zeros(FEATURE_LEN + 1)
+    buf[1] = CMD_BUFFER_WRITE
+    put_u16(mut buf, 3, offset)
+    put_u16(mut buf, 5, data.len)
+    for i in 0..data.len { buf[7 + i] = data[i] }
+    buf
+}
+
+/// Copy the whole transfer buffer into `file` at `offset`.
+pub fn push_frame(file: u16, offset: u64) -> Vec<u8> { file_frame(CMD_PUSH, file, offset, BUFFER_LEN) }
+
+/// Commit the file written to `slot`.
+pub fn commit_frame(slot: u8) -> Vec<u8> { output_report([CMD_COMMIT, slot + 1]) }
+
+/// Make the keyboard run `slot`. Stored data is not touched.
+pub fn select_frame(slot: u8) -> Vec<u8> { output_report([CMD_SELECT, slot + 1]) }
+
+/// One frame of a write.
+@derive(Eq)
+pub enum WriteStep {
+    /// An output report, then (if `ack` is set) an answer that starts with
+    /// `ack` and carries `ACK_OK`.
+    Output { report: Vec<u8>, ack: Option<u8> },
+    Feature { report: Vec<u8> },
+}
+
+/// The frames that store `payload` in `slot`: open the file, then for each
+/// 1024-byte window of `REGION_LEN` two buffer writes and a push, then
+/// commit. This is the 122-frame sequence GG sends.
+pub fn write_plan(slot: u8, payload: [u8]) -> Vec<WriteStep> requires payload.len <= REGION_LEN {
+    let file: u16 = profile_file(slot)
+    let whole = zeros(REGION_LEN)
+    for i in 0..payload.len { whole[i] = payload[i] }
+    let steps: Vec<WriteStep> = []
+    steps.push(.Output { report: open_frame(file), ack: .Some(CMD_OPEN) })
+    for i in 0..REGION_LEN / BUFFER_LEN {
+        for j in 0..BUFFER_LEN / CHUNK_LEN {
+            let at: u64 = i * BUFFER_LEN + j * CHUNK_LEN
+            steps.push(.Feature { report: buffer_write(j * CHUNK_LEN, whole.view_of()[at..at + CHUNK_LEN]) })
+        }
+        steps.push(.Output { report: push_frame(file, i * BUFFER_LEN), ack: .Some(CMD_PUSH) })
+    }
+    steps.push(.Output { report: commit_frame(slot), ack: .None })
+    steps
+}
+
+/// The CRC-32 a profile ends with: STM32 hardware CRC (polynomial
+/// `0x04C11DB7`, init `0xFFFFFFFF`, no reflection, no final XOR), fed with
+/// the data as little-endian 32-bit words.
+pub fn stm32_crc(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    let at: u64 = 0
+    while at < data.len {
+        let n: u64 = std.num.min(data.len - at, 4u64)
+        for i in 0..n {
+            crc = crc ^ (data[at + n - 1 - i].to_u32() << 24)
+            for _ in 0..8u64 {
+                let high: bool = (crc & 0x8000_0000) != 0
+                crc = (crc & 0x7FFF_FFFF) << 1
+                if high { crc = crc ^ 0x04C1_1DB7 }
+            }
+        }
+        at += n
+    }
+    crc
+}
+
+/// Profile layout version, the first word of a profile. Firmware before
+/// 4.16.3 uses A; B adds Rapid Tap.
+@derive(Copy, Eq, Show)
+pub enum Schema { A, B }
+
+pub fn Schema.from_word(word: u16) -> Option<Schema> {
+    if word == 0x000A { return .Some(.A) }
+    if word == 0x000B { return .Some(.B) }
+    .None
+}
+
+pub fn Schema.name(s: Schema) -> str { match s { .A => "a", .B => "b" } }
+
+/// Payload length, checksum included.
+pub fn Schema.payload_len(s: Schema) -> u64 { match s { .A => 11648, .B => 11696 } }
+
+priv fn Schema.macros_at(s: Schema) -> u64 { match s { .A => 2025, .B => 2076 } }
+
+/// Which layer of key mappings: the normal one, or the one active while the
+/// META key is held.
+@derive(Copy, Eq, Show)
+pub enum Layer { Base, Meta }
+
+pub fn Layer.name(l: Layer) -> str { match l { .Base => "base", .Meta => "meta" } }
+
+pub fn Layer.parse(s: str) -> Option<Layer> {
+    match s { "base" => .Some(.Base), "meta" => .Some(.Meta), _ => .None }
+}
+
+priv fn mapping_slot(key: u8) -> Option<u64> {
+    if key == 0xFF { return .None }
+    for i in 0..SLOT_KEYS.len { if SLOT_KEYS[i] == key { return .Some(i) } }
+    .None
+}
+
+/// One key mapping: a function byte and four codes.
+@derive(Copy, Eq, Show)
+pub struct Mapping { function: u8, codes: [u8; 4] }
+
+/// What GG ships for a key in `layer`: the base layer binds every key to
+/// itself, the META layer leaves keys unbound. Both type the key.
+pub fn Mapping.stock(layer: Layer, key: u8) -> Mapping {
+    match layer { .Base => Mapping.key(key), .Meta => Mapping { function: 0, codes: [0, 0, 0, 0] } }
+}
+
+/// Send `key` instead.
+pub fn Mapping.key(key: u8) -> Mapping { Mapping { function: FN_KEY, codes: [key, 0, 0, 0] } }
+
+/// A decoded `Mapping`.
+@derive(Eq, Show)
+pub enum Action {
+    /// The key types itself.
+    Default,
+    Key { key: u8 },
+    Combo { keys: Vec<u8> },
+    Mouse { button: u8 },
+    Media { codes: str },
+    /// A META function (layer switch or a keyboard feature).
+    Meta { codes: str },
+    /// Plays a macro; `index` is GG's raw binding byte.
+    Macro { index: u8 },
+    Other { function: u8, codes: str },
+}
+
+pub fn hex_bytes(bytes: [u8]) -> str {
+    let s: str = ""
+    for b in bytes { s.push_hex_u64(b.to_u64(), 2) }
+    s
+}
+
+/// What this mapping does on `own`, the key it belongs to.
+pub fn Mapping.action(m: Mapping, own: u8) -> Action {
+    let c: [u8; 4] = m.codes
+    let f: u8 = m.function
+    // GG binds every key to itself by default and leaves unused slots all
+    // zero; both type the key as usual.
+    if f == 0 && c == [0u8, 0, 0, 0] { return .Default }
+    if f == FN_KEY {
+        if c == [own, 0, 0, 0] { return .Default }
+        let keys: Vec<u8> = []
+        for k in c { if k != 0 { keys.push(k) } }
+        if keys.len() == 1 { return .Key { key: keys[0] } }
+        return .Combo { keys }
+    }
+    if f >= 1 && f <= 8 { return .Mouse { button: f } }
+    if f == FN_MEDIA { return .Media { codes: hex_bytes(c) } }
+    if f == FN_META { return .Meta { codes: hex_bytes(c) } }
+    if f == FN_MACRO { return .Macro { index: c[2] } }
+    .Other { function: f, codes: hex_bytes(c) }
+}
+
+pub enum ProfileError {
+    Empty,
+    UnknownSchema { word: u16 },
+    Short { got: u64, want: u64 },
+    Invalid { why: str },
+}
+
+pub fn ProfileError.message(e: ProfileError) -> str {
+    match e {
+        .Empty => "the slot is empty (no saved profile)",
+        .UnknownSchema { word } => "unknown profile schema 0x${std.text.fmt_hex_u64(word.to_u64(), 4)}",
+        .Short { got, want } => "profile is ${got} bytes, its schema needs ${want}",
+        .Invalid { why } => why.clone(),
+    }
+}
+
+/// One slot's payload. Edits change only the bytes they are about and
+/// recompute the checksum, so everything apexkb does not understand (macros,
+/// GUID, Rapid Tap, unknown bytes) is kept as read.
+@derive(Eq)
+pub struct Profile { bytes: Vec<u8>, schema: Schema }
+
+/// Parse a payload read from a slot. Bytes past the schema's length are
+/// dropped. The checksum is not checked here; see `Profile.checksum_ok`.
+pub fn Profile.parse(bytes: [u8]) -> Profile fails { ProfileError } {
+    let lo: u16 = if bytes.len > 0 { bytes[0].to_u16() } else { 0 }
+    let hi: u16 = if bytes.len > 1 { bytes[1].to_u16() } else { 0 }
+    let word: u16 = lo | (hi << 8)
+    let .Some(schema) = Schema.from_word(word) else {
+        if word == 0 || word == 0xFFFF { fail ProfileError.Empty }
+        fail ProfileError.UnknownSchema { word }
+    }
+    let want: u64 = schema.payload_len()
+    if bytes.len < want { fail ProfileError.Short { got: bytes.len, want } }
+    Profile { bytes: bytes[0..want].to_vec(), schema }
+}
+
+priv fn Profile.checksum_at(p: Profile) -> u64 { p.bytes.len() - 4 }
+
+pub fn Profile.stored_checksum(p: Profile) -> u32 { u32_at(p.bytes.view_of(), p.checksum_at()) }
+
+pub fn Profile.checksum(p: Profile) -> u32 { stm32_crc(p.bytes.view_of()[0..p.checksum_at()]) }
+
+pub fn Profile.checksum_ok(p: Profile) -> bool { p.stored_checksum() == p.checksum() }
+
+priv fn Profile.seal(mut p: Profile) {
+    let at: u64 = p.checksum_at()
+    let crc: u64 = p.checksum().to_u64()
+    put_u16(mut p.bytes, at, crc & 0xFFFF)
+    put_u16(mut p.bytes, at + 2, crc >> 16)
+}
+
+pub fn Profile.name(p: Profile) -> str {
+    let end: u64 = NAME_AT
+    while end < NAME_AT + NAME_LEN && p.bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(p.bytes.view_of()[NAME_AT..end])
+}
+
+/// Rename the profile: printable ASCII, at most 23 characters.
+pub fn Profile.set_name(mut p: Profile, name: str) fails { ProfileError } {
+    let bytes: [u8] = name
+    let ok: bool = bytes.len > 0 && bytes.len < NAME_LEN
+    for b in bytes { if b < 0x20 || b >= 0x7F { ok = false } }
+    if !ok { fail ProfileError.Invalid { why: "a profile name is 1-${NAME_LEN - 1} printable ASCII characters" } }
+    for i in 0..NAME_LEN { p.bytes[NAME_AT + i] = if i < bytes.len { bytes[i] } else { 0 } }
+    p.seal()
+}
+
+priv fn mapping_at(layer: Layer, slot: u64) -> u64 {
+    let table: u64 = match layer { .Base => MAPPINGS_AT, .Meta => META_MAPPINGS_AT }
+    table + slot * MAPPING_LEN
+}
+
+priv fn Profile.mapping_in(p: Profile, layer: Layer, slot: u64) -> Mapping {
+    let at: u64 = mapping_at(layer, slot)
+    Mapping { function: p.bytes[at], codes: [p.bytes[at + 1], p.bytes[at + 2], p.bytes[at + 3], p.bytes[at + 4]] }
+}
+
+/// The mapping of `key`, or `.None` if the profile has no slot for it.
+pub fn Profile.mapping(p: Profile, layer: Layer, key: u8) -> Option<Mapping> {
+    let .Some(slot) = mapping_slot(key) else { return .None }
+    .Some(p.mapping_in(layer, slot))
+}
+
+pub fn Profile.set_mapping(mut p: Profile, layer: Layer, key: u8, m: Mapping) fails { ProfileError } {
+    let .Some(slot) = mapping_slot(key) else {
+        fail ProfileError.Invalid { why: "${key_name(key)} cannot be remapped in an onboard profile" }
+    }
+    let at: u64 = mapping_at(layer, slot)
+    p.bytes[at] = m.function
+    for i in 0..4u64 { p.bytes[at + 1 + i] = m.codes[i] }
+    p.seal()
+}
+
+/// A key that does something other than type itself.
+@derive(Eq, Show)
+pub struct KeyMapping { key: u8, layer: Layer, action: Action }
+
+/// Every key of `layer` that does something other than type itself.
+/// Stock profiles already bind the media controls and some META
+/// functions this way.
+pub fn Profile.mappings(p: Profile, layer: Layer) -> Vec<KeyMapping> {
+    let out: Vec<KeyMapping> = []
+    for slot in 0..SLOT_KEYS.len {
+        let key: u8 = SLOT_KEYS[slot]
+        if key == 0xFF { continue }
+        let action = p.mapping_in(layer, slot).action(key)
+        if action != .Default { out.push(KeyMapping { key, layer, action }) }
+    }
+    out
+}
+
+/// The key that switches to the META layer.
+pub fn Profile.meta_key(p: Profile) -> Option<u8> {
+    let k: u8 = p.bytes[META_KEY_AT]
+    if k == 0 { .None } else { .Some(k) }
+}
+
+pub fn Profile.oled(p: Profile) -> Frame {
+    let f = Frame.new()
+    for i in 0..FRAME_BYTES { f.bits[i] = p.bytes[OLED_AT + i] }
+    f
+}
+
+pub fn Profile.set_oled(mut p: Profile, frame: Frame) {
+    for i in 0..FRAME_BYTES { p.bytes[OLED_AT + i] = frame.bits[i] }
+    p.seal()
+}
+
+/// The lighting options a profile stores. Per-key lighting is not among
+/// them.
+@derive(Copy)
+pub struct LightingOptions {
+    lock_key_color: Rgb,
+    meta_key_color: Rgb,
+    disabled_win_key_color: Rgb,
+    meta_key_dimmer: u8,
+    idle_dimmer: u8,
+    idle_timeout_ms: u32,
+}
+
+priv fn Profile.rgb_at(p: Profile, at: u64) -> Rgb { rgb(p.bytes[at], p.bytes[at + 1], p.bytes[at + 2]) }
+
+pub fn Profile.lighting(p: Profile) -> LightingOptions {
+    LightingOptions {
+        lock_key_color: p.rgb_at(LIGHTING_AT + 6),
+        meta_key_color: p.rgb_at(LIGHTING_AT + 9),
+        disabled_win_key_color: p.rgb_at(LIGHTING_AT + 12),
+        meta_key_dimmer: p.bytes[LIGHTING_AT + 51],
+        idle_dimmer: p.bytes[LIGHTING_AT + 52],
+        idle_timeout_ms: u32_at(p.bytes.view_of(), LIGHTING_AT + 53),
+    }
+}
+
+/// Bytes of the macro block in use (not zero).
+pub fn Profile.macro_bytes(p: Profile) -> u64 {
+    let at: u64 = p.schema.macros_at()
+    let n: u64 = 0
+    for i in at..at + MACROS_LEN { if p.bytes[i] != 0 { n += 1 } }
+    n
+}
+
+pub fn Profile.guid(p: Profile) -> str {
+    let at: u64 = p.schema.macros_at() + MACROS_LEN
+    hex_bytes(p.bytes.view_of()[at..at + GUID_LEN])
+}
+
+/// A schema A profile with every base key bound to itself and the META
+/// layer unbound, as GG ships it. For tests.
+pub fn stock_profile() -> Profile {
+    let b = zeros(Schema.A.payload_len())
+    b[0] = 0x0A
+    let name: [u8] = "Config 1"
+    for i in 0..name.len { b[NAME_AT + i] = name[i] }
+    b[META_KEY_AT] = 0xF0
+    for slot in 0..SLOT_KEYS.len {
+        if SLOT_KEYS[slot] == 0xFF { continue }
+        b[mapping_at(.Base, slot)] = FN_KEY
+        b[mapping_at(.Base, slot) + 1] = SLOT_KEYS[slot]
+    }
+    let p = Profile { bytes: b, schema: .A }
+    p.seal()
+    p
+}
+
+priv fn starts(v: Vec<u8>, want: [u8]) -> bool {
+    for i in 0..want.len { if v[i] != want[i] { return false } }
+    true
+}
+
+test "crc matches the STM32 unit" {
+    assert stm32_crc([0, 0, 0, 0]) == 0xC704_DD7B
+    assert stm32_crc([]) == 0xFFFF_FFFF
+}
+
+test "onboard frames" {
+    assert starts(pull_frame(0x0201, 1024, 1024), [0, 0x85, 0, 0x01, 0x02, 0, 4, 0, 0, 0, 4, 0])
+    let r = read_request(512, 512)
+    assert r.len() == 643
+    assert starts(r, [0, 0x83, 0, 0, 2, 0, 2])
+    assert starts(open_frame(0x0203), [0, 0x88, 0, 0x03, 0x02])
+    let nines: [u8; 512] = [9; 512]
+    let w = buffer_write(512, nines)
+    assert w.len() == 643
+    assert starts(w, [0, 0x03, 0, 0, 2, 0, 2, 9])
+    assert starts(push_frame(0x0201, 39 * 1024), [0, 0x05, 0, 0x01, 0x02, 0, 0x9C, 0, 0, 0, 4])
+    assert starts(commit_frame(0), [0, 0xEB, 1])
+    assert starts(select_frame(4), [0, 0x89, 5])
+}
+
+test "write plan is GG's sequence" {
+    let p = stock_profile()
+    let plan = write_plan(2, p.bytes.view_of())
+    // open, 40 x (2 buffer writes + push), commit
+    assert plan.len() == 122
+    assert plan[0] == WriteStep.Output { report: open_frame(0x0203), ack: .Some(CMD_OPEN) }
+    assert plan[1] == WriteStep.Feature { report: buffer_write(0, p.bytes.view_of()[0..512]) }
+    assert plan[2] == WriteStep.Feature { report: buffer_write(512, p.bytes.view_of()[512..1024]) }
+    assert plan[3] == WriteStep.Output { report: push_frame(0x0203, 0), ack: .Some(CMD_PUSH) }
+    // Past the payload, the region is padded with zeros.
+    assert plan[118] == WriteStep.Feature { report: buffer_write(0, zeros(512).view_of()) }
+    assert plan[121] == WriteStep.Output { report: commit_frame(2), ack: .None }
+}
+
+priv fn parse_problem(bytes: [u8]) -> str {
+    try { let _ = Profile.parse(bytes)?; "" } catch { e => e.message() }
+}
+
+test "parse refuses empty and unknown profiles" {
+    assert parse_problem(zeros(12288).view_of()) == "the slot is empty (no saved profile)"
+    assert parse_problem([0xFF, 0xFF, 0xFF]) == "the slot is empty (no saved profile)"
+    assert parse_problem([0x0C, 0, 0, 0]) == "unknown profile schema 0x000c"
+    assert parse_problem([0x0B, 0, 0, 0]) == "profile is 4 bytes, its schema needs 11696"
+}
+
+test "stock profile decodes" {
+    let p = stock_profile()
+    assert p.checksum_ok()
+    assert p.name() == "Config 1"
+    assert p.meta_key() == .Some(0xF0)
+    assert p.mappings(.Base).len() == 0
+    assert p.mappings(.Meta).len() == 0
+}
+
+test "edits touch only their bytes" {
+    let before = stock_profile()
+    let p = before.clone()
+    let caps: u8 = 0x39
+    let esc: u8 = 0x29
+    p.set_mapping(.Meta, caps, Mapping.key(esc))?
+    assert p.checksum_ok()
+    assert p.mapping(.Meta, caps) == .Some(Mapping.key(esc))
+    assert p.mapping(.Base, caps) == .Some(Mapping.key(caps))
+    let maps = p.mappings(.Meta)
+    assert maps.len() == 1
+    assert maps[0] == KeyMapping { key: caps, layer: .Meta, action: .Key { key: esc } }
+    // Caps lock is slot 3 of the META table; its function byte and first
+    // code change, and nothing else.
+    let at: u64 = META_MAPPINGS_AT + 3 * MAPPING_LEN
+    for i in 0..p.checksum_at() {
+        assert (p.bytes[i] != before.bytes[i]) == (i == at || i == at + 1)
+    }
+    // Back to stock restores the original bytes.
+    p.set_mapping(.Meta, caps, Mapping.stock(.Meta, caps))?
+    assert p == before
+}
+
+priv fn refuses_name(mut p: Profile, name: str) -> bool {
+    try { p.set_name(name)?; false } catch { _ => true }
+}
+
+test "profile name and oled" {
+    let p = stock_profile()
+    p.set_name("Gaming")?
+    assert p.name() == "Gaming"
+    assert refuses_name(mut p, "x".repeat(24))
+    assert refuses_name(mut p, "")
+    assert refuses_name(mut p, "café")
+    let f = Frame.new()
+    f.set(0, 0, true)
+    p.set_oled(f)
+    assert p.oled() == f
+    assert p.bytes[OLED_AT] == 0x80
+    assert p.checksum_ok()
+}
+
+test "keys without a slot are refused" {
+    let p = stock_profile()
+    // 0x65 (application) has no mapping slot.
+    let refused: bool = try { p.set_mapping(.Base, 0x65, Mapping.key(4))?; false } catch { _ => true }
+    assert refused
+    assert p.mapping(.Base, 0x65) == .None
+}
+
+test "mapping actions" {
+    assert Mapping { function: 0, codes: [0, 0, 0, 0] }.action(4) == .Default
+    assert Mapping { function: 0x51, codes: [4, 0, 0, 0] }.action(4) == .Default
+    assert Mapping { function: 0x51, codes: [5, 0, 0, 0] }.action(4) == Action.Key { key: 5 }
+    assert Mapping { function: 0x51, codes: [0xE0, 6, 0, 0] }.action(4) == Action.Combo { keys: [0xE0, 6] }
+    assert Mapping { function: 0x02, codes: [0, 0, 0, 0] }.action(4) == Action.Mouse { button: 2 }
+    assert Mapping { function: 0x62, codes: [1, 0, 0, 0] }.action(4) == Action.Meta { codes: "01000000" }
+    assert Mapping { function: 0x71, codes: [0, 0, 14, 0] }.action(4) == Action.Macro { index: 14 }
+}

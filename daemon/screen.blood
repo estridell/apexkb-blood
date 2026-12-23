@@ -1,0 +1,136 @@
+namespace apexkb_blood
+
+// Composes OLED frames from the current `OledMode`.
+
+/// Samples CPU and memory usage from /proc.
+@derive(Copy)
+pub struct SysSampler {
+    /// Busy and total CPU time at the last sample.
+    prev_cpu: Option<(u64, u64)>,
+    last: Option<u64>,
+    cpu: f32,
+    mem: f32,
+}
+
+pub fn SysSampler.new() -> SysSampler { SysSampler { prev_cpu: .None, last: .None, cpu: 0.0, mem: 0.0 } }
+
+/// Sample /proc, at most once a second.
+pub fn SysSampler.refresh(mut s: SysSampler, now: u64) needs { std.sys.Fs } {
+    if s.last is .Some(at) && ns_since(at, now) < 1_000_000_000 { return }
+    s.last = .Some(now)
+    if cpu_times(std.sys.Fs.read_text("/proc/stat") ?? "") is .Some((busy, total)) {
+        if s.prev_cpu is .Some((was_busy, was_total)) && total > was_total {
+            s.cpu = ns_since(was_busy, busy).to_f32() / (total - was_total).to_f32()
+        }
+        s.prev_cpu = .Some((busy, total))
+    }
+    if used_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "") is .Some(used) { s.mem = used }
+}
+
+/// Busy and total time from the first line of /proc/stat.
+priv fn cpu_times(stat: str) -> Option<(u64, u64)> {
+    let nums: Vec<u64> = []
+    for line in stat.lines() {
+        for word in line.split_whitespace() { nums.push(std.num.parse_u64(word) ?? continue) }
+        break
+    }
+    if nums.len() < 4 { return .None }
+    let total: u64 = 0
+    for n in nums { total += n }
+    let idle: u64 = nums[3] + (if nums.len() > 4 { nums[4] } else { 0 })
+    .Some((total - idle, total))
+}
+
+/// The share of memory in use, from /proc/meminfo.
+priv fn used_memory(info: str) -> Option<f32> {
+    let total: Option<f32> = .None
+    let available: Option<f32> = .None
+    for line in info.lines() {
+        if line.starts_with("MemTotal:") { total = second_word(line) }
+        if line.starts_with("MemAvailable:") { available = second_word(line) }
+    }
+    let .Some(t) = total else { return .None }
+    let .Some(a) = available else { return .None }
+    .Some(1.0 - a / t)
+}
+
+priv fn second_word(line: str) -> Option<f32> {
+    let i: u64 = 0
+    for word in line.split_whitespace() {
+        if i == 1 { return .Some((std.num.parse_u64(word) ?? return .None).to_f32()) }
+        i += 1
+    }
+    .None
+}
+
+/// A label, a percentage and a bar for a `value` from 0 to 1.
+priv fn draw_bar(mut f: Frame, label: str, value: f32, y: u64) {
+    let percent: str = ""
+    percent.push_f64((value * 100.0).to_f64(), 0)
+    let text: str = "${label} "
+    for _ in percent.len..std.num.max(3u64, percent.len) { text.push(" ") }
+    draw_text(mut f, "${text}${percent}%", .Left, Area { x: 2, y: y.to_i64(), w: 60, h: 18 })
+    f.outline(64, y + 4, 62, 10)
+    f.fill(65, y + 5, std.f32.round(60.0 * std.num.clamp(value, 0.0f32, 1.0f32)).to_u64(), 8)
+}
+
+/// The frame to show at `t_ms`, or `.None` to leave the OLED alone.
+pub fn render_oled(mode: OledMode, notification: Option<Notification>, sys: SysSampler, t_ms: u64) -> Option<Frame> needs { std.sys.Clock } {
+    if notification is .Some(n) {
+        let f = Frame.new()
+        f.outline(0, 0, WIDTH, HEIGHT)
+        draw_text(mut f, n.text, .Center, Area { x: 3, y: 2, w: WIDTH - 6, h: HEIGHT - 4 })
+        return .Some(f)
+    }
+    match mode {
+        .Release => .None,
+        .Blank => .Some(Frame.new()),
+        .Text { text, align } => .Some(Frame.text(text, align)),
+        .Image { frames, .. } => frame_at(frames, t_ms),
+        .Clock { format } => .Some(Frame.text(strftime(format, local_now()) ?? "", .Center)),
+        .Sysinfo => {
+            let f = Frame.new()
+            draw_bar(mut f, "CPU", sys.cpu, 1)
+            draw_bar(mut f, "RAM", sys.mem, 21)
+            .Some(f)
+        }
+    }
+}
+
+/// The frame of a looping animation at `t_ms`.
+priv fn frame_at(frames: Vec<AnimFrame>, t_ms: u64) -> Option<Frame> {
+    let total: u64 = 0
+    for f in frames { total += std.num.max(f.delay_ms, 1u32).to_u64() }
+    let t: u64 = t_ms % std.num.max(total, 1u64)
+    for f in frames {
+        let d: u64 = std.num.max(f.delay_ms, 1u32).to_u64()
+        if t < d { return .Some(f.frame.clone()) }
+        t -= d
+    }
+    .None
+}
+
+test "cpu and memory come from proc" {
+    assert cpu_times("cpu  10 0 5 80 5 0 0 0 0 0\ncpu0 1 1 1 1\n") == .Some((15, 100))
+    assert cpu_times("") is .None
+    assert used_memory("MemTotal:  1000 kB\nMemFree: 1 kB\nMemAvailable:  250 kB\n") == .Some(0.75)
+}
+
+test "animations loop" {
+    let on = Frame.new()
+    on.invert()
+    let frames: Vec<AnimFrame> = [AnimFrame { frame: Frame.new(), delay_ms: 20 }, AnimFrame { frame: on.clone(), delay_ms: 30 }]
+    assert frame_at(frames, 19) == .Some(Frame.new())
+    assert frame_at(frames, 20) == .Some(on.clone())
+    assert frame_at(frames, 50) == .Some(Frame.new())
+    assert frame_at([], 5) is .None
+}
+
+test "notifications cover the mode" {
+    provide { std.sys.Clock.Test } {
+        let n = Notification { text: "hi", until: 0 }
+        let f = render_oled(.Release, .Some(n), SysSampler.new(), 0) ?? Frame.new()
+        assert f.get(0, 0) && f.get(127, 39)
+        assert render_oled(.Release, .None, SysSampler.new(), 0) is .None
+    }
+}

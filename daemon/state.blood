@@ -1,0 +1,452 @@
+namespace apexkb_blood
+
+// The daemon's model of what the keyboard should be showing.
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Right, Left, Up, Down }
+
+pub fn Direction.name(d: Direction) -> str {
+    match d { .Right => "right", .Left => "left", .Up => "up", .Down => "down" }
+}
+
+pub fn Direction.parse(s: str) -> Option<Direction> {
+    match s { "right" => .Some(.Right), "left" => .Some(.Left), "up" => .Some(.Up), "down" => .Some(.Down), _ => .None }
+}
+
+/// Software lighting effect for the whole board. Per-key overrides in
+/// `Lighting.keys` are painted on top.
+@derive(Copy)
+pub enum Effect {
+    /// All LEDs off.
+    Off,
+    /// One solid color.
+    Static { color: Rgb },
+    /// Fade a color in and out.
+    Breathe { color: Rgb, period_ms: u32 },
+    /// Whole board cycles through the hue wheel.
+    Spectrum { period_ms: u32 },
+    /// Rainbow sweeping across the board. `wavelength` is the width of one
+    /// full rainbow, in key units.
+    Wave { period_ms: u32, wavelength: f32, direction: Direction },
+    /// Static two-color gradient across the board.
+    Gradient { start: Rgb, end: Rgb, direction: Direction },
+    /// Random keys glint on a background.
+    Twinkle { color: Rgb, background: Rgb, period_ms: u32 },
+    /// Hand lighting back to the keyboard's own onboard profile.
+    Onboard,
+}
+
+/// Whether the colors change over time, so every tick needs rendering.
+pub fn Effect.is_animated(e: Effect) -> bool {
+    match e { .Breathe { .. } | .Spectrum { .. } | .Wave { .. } | .Twinkle { .. } => true, _ => false }
+}
+
+pub fn Effect.to_json(e: Effect) -> std.json.Value {
+    match e {
+        .Off => tagged("off", []),
+        .Onboard => tagged("onboard", []),
+        .Static { color } => tagged("static", [("color", jcolor(color))]),
+        .Breathe { color, period_ms } => tagged("breathe", [("color", jcolor(color)), ("period_ms", jint(period_ms.to_u64()))]),
+        .Spectrum { period_ms } => tagged("spectrum", [("period_ms", jint(period_ms.to_u64()))]),
+        .Wave { period_ms, wavelength, direction } => tagged("wave", [
+            ("period_ms", jint(period_ms.to_u64())), ("wavelength", jfloat32(wavelength)), ("direction", jstr(direction.name())),
+        ]),
+        .Gradient { start, end, direction } => tagged("gradient", [
+            ("from", jcolor(start)), ("to", jcolor(end)), ("direction", jstr(direction.name())),
+        ]),
+        .Twinkle { color, background, period_ms } => tagged("twinkle", [
+            ("color", jcolor(color)), ("background", jcolor(background)), ("period_ms", jint(period_ms.to_u64())),
+        ]),
+    }
+}
+
+pub fn Effect.from_json(v: std.json.Value) -> Effect fails { BadJson } {
+    match tag_of(v, "Effect")? {
+        "off" => .Off,
+        "onboard" => .Onboard,
+        "static" => .Static { color: color_in(v, "color")? },
+        "breathe" => .Breathe { color: color_in(v, "color")?, period_ms: u32_or(v, "period_ms", 3000)? },
+        "spectrum" => .Spectrum { period_ms: u32_or(v, "period_ms", 10000)? },
+        "wave" => .Wave {
+            period_ms: u32_or(v, "period_ms", 3000)?,
+            wavelength: f32_or(v, "wavelength", 18.0)?,
+            direction: direction_or_right(v)?,
+        },
+        "gradient" => .Gradient { start: color_in(v, "from")?, end: color_in(v, "to")?, direction: direction_or_right(v)? },
+        "twinkle" => .Twinkle {
+            color: color_in(v, "color")?,
+            background: color_or(v, "background", BLACK)?,
+            period_ms: u32_or(v, "period_ms", 3000)?,
+        },
+        got => fail in_field("type", unknown_variant(got, "`off`, `static`, `breathe`, `spectrum`, `wave`, `gradient`, `twinkle`, `onboard`")),
+    }
+}
+
+pub fn jcolor(c: Rgb) -> std.json.Value { jstr(c.hex()) }
+
+/// An object whose `type` is `name`.
+priv fn tagged(name: str, move rest: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [("type", jstr(name))]
+    for p in rest { pairs.push((p.0.clone(), p.1.clone())) }
+    jobj(move pairs)
+}
+
+/// The `type` of an object that says which `what` it is.
+priv fn tag_of(v: std.json.Value, what: str) -> str fails { BadJson } {
+    need_object(v, "internally tagged enum ${what}")?
+    text_in(v, "type")?
+}
+
+priv fn direction_or_right(v: std.json.Value) -> Direction fails { BadJson } {
+    if v.get_view("direction") is .None { return .Right }
+    let name: str = text_in(v, "direction")?
+    let .Some(got) = Direction.parse(name) else { fail in_field("direction", unknown_variant(name, "`right`, `left`, `up`, `down`")) }
+    got
+}
+
+/// Lighting that responds to key presses, drawn over the effect and the
+/// per-key overrides.
+@derive(Copy)
+pub enum Reactive {
+    /// Key presses are not read.
+    Off,
+    /// A pressed key lights up while held, then fades out.
+    Keys { color: Rgb, fade_ms: u32 },
+    /// A ring spreads out from each pressed key and fades as it goes.
+    /// `speed` is in key units per second and `width` in key units.
+    Ripple { color: Rgb, fade_ms: u32, speed: f32, width: f32 },
+}
+
+pub fn Reactive.is_on(r: Reactive) -> bool { !(r is .Off) }
+
+/// Whether `press` still lights anything at `now`.
+pub fn Reactive.lights(r: Reactive, press: Press, now: u64) -> bool {
+    match r {
+        .Off => false,
+        .Keys { fade_ms, .. } => if press.released is .Some(at) { !faded(at, fade_ms, now) } else { true },
+        .Ripple { fade_ms, .. } => !faded(press.at, fade_ms, now),
+    }
+}
+
+priv fn faded(since: u64, fade_ms: u32, now: u64) -> bool { ns_since(since, now) / 1_000_000 >= fade_ms.to_u64() }
+
+/// Nanoseconds from `at` to `now`, or 0 if `at` is still to come.
+pub fn ns_since(at: u64, now: u64) -> u64 { if now > at { now - at } else { 0 } }
+
+priv const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 }
+
+pub fn Reactive.to_json(r: Reactive) -> std.json.Value {
+    match r {
+        .Off => tagged("off", []),
+        .Keys { color, fade_ms } => tagged("keys", [("color", jcolor(color)), ("fade_ms", jint(fade_ms.to_u64()))]),
+        .Ripple { color, fade_ms, speed, width } => tagged("ripple", [
+            ("color", jcolor(color)), ("fade_ms", jint(fade_ms.to_u64())), ("speed", jfloat32(speed)), ("width", jfloat32(width)),
+        ]),
+    }
+}
+
+pub fn Reactive.from_json(v: std.json.Value) -> Reactive fails { BadJson } {
+    match tag_of(v, "Reactive")? {
+        "off" => .Off,
+        "keys" => .Keys { color: color_or(v, "color", WHITE)?, fade_ms: u32_or(v, "fade_ms", 500)? },
+        "ripple" => .Ripple {
+            color: color_or(v, "color", WHITE)?,
+            fade_ms: u32_or(v, "fade_ms", 1000)?,
+            speed: f32_or(v, "speed", 20.0)?,
+            width: f32_or(v, "width", 1.5)?,
+        },
+        got => fail in_field("type", unknown_variant(got, "`off`, `keys`, `ripple`")),
+    }
+}
+
+/// Persistent lighting configuration.
+pub struct Lighting {
+    effect: Effect,
+    /// Per-key colors painted over the effect, in order of key code.
+    keys: Vec<KeyColor>,
+    /// Response to key presses, painted over the overrides.
+    reactive: Reactive,
+    /// Global brightness, 0-100. Applied in software.
+    brightness: u8,
+}
+
+pub fn Lighting.new() -> Lighting { Lighting { effect: .Onboard, keys: [], reactive: .Off, brightness: 100 } }
+
+/// The override color of `key`, if it has one.
+pub fn Lighting.key_color(l: Lighting, key: u8) -> Option<Rgb> {
+    for k in l.keys { if k.key == key { return .Some(k.color) } }
+    .None
+}
+
+pub fn Lighting.set_key(mut l: Lighting, key: u8, color: Rgb) {
+    let at: u64 = 0
+    while at < l.keys.len() && l.keys[at].key < key { at += 1 }
+    if at < l.keys.len() && l.keys[at].key == key {
+        l.keys[at].color = color
+    } else {
+        let _ = try l.keys.insert(at, KeyColor { key, color })
+    }
+}
+
+pub fn Lighting.to_json(l: Lighting) -> std.json.Value {
+    let keys: Vec<(str, std.json.Value)> = []
+    for k in l.keys { keys.push((key_name(k.key), jcolor(k.color))) }
+    jobj([
+        ("effect", l.effect.to_json()),
+        ("keys", jobj(move keys)),
+        ("reactive", l.reactive.to_json()),
+        ("brightness", jint(l.brightness.to_u64())),
+    ])
+}
+
+pub fn Lighting.from_json(v: std.json.Value) -> Lighting fails { BadJson } {
+    need_object(v, "struct Lighting")?
+    let l = Lighting.new()
+    if v.get_view("effect") is .Some(e) { l.effect = try { Effect.from_json(e)? } catch { why => fail in_field("effect", why) } }
+    if v.get_view("keys") is .Some(keys) {
+        let .Object { keys: names, values } = keys else { fail in_field("keys", wrong_type(keys, "a map")) }
+        for i in 0..names.len() {
+            let .Some(key) = parse_key(names.get(i)) else { fail in_field("keys", BadJson { why: UnknownKey { name: names.get(i).clone() }.message() }) }
+            l.set_key(key, try { color_of(values.get(i))? } catch { why => fail in_field("keys.${names.get(i)}", why) })
+        }
+    }
+    if v.get_view("reactive") is .Some(r) { l.reactive = try { Reactive.from_json(r)? } catch { why => fail in_field("reactive", why) } }
+    l.brightness = u8_or(v, "brightness", l.brightness)?
+    l
+}
+
+/// What the OLED shows when no notification is active.
+pub enum OledMode {
+    /// apexkb clears the OLED once and then stops drawing on it.
+    Release,
+    /// Screen off.
+    Blank,
+    Text { text: str, align: Align },
+    /// A still image or animation.
+    Image { name: str, frames: Vec<AnimFrame> },
+    /// Current time, `format` is a strftime string.
+    Clock { format: str },
+    /// CPU and memory usage bars. The default, because a mode that keeps
+    /// redrawing also clears the frame the firmware menu leaves behind.
+    Sysinfo,
+}
+
+pub const DEFAULT_CLOCK: str = "%H:%M"
+
+pub fn OledMode.to_json(m: OledMode) -> std.json.Value {
+    match m {
+        .Release => tagged("release", []),
+        .Blank => tagged("blank", []),
+        .Sysinfo => tagged("sysinfo", []),
+        .Text { text, align } => tagged("text", [("text", jstr(text)), ("align", jstr(align.name()))]),
+        .Clock { format } => tagged("clock", [("format", jstr(format))]),
+        .Image { name, frames } => {
+            let list: Vec<std.json.Value> = []
+            for f in frames { list.push(jobj([("frame", jstr(f.frame.to_base64())), ("delay_ms", jint(f.delay_ms.to_u64()))])) }
+            tagged("image", [("name", jstr(name)), ("frames", jlist(move list))])
+        }
+    }
+}
+
+/// Like `to_json` but without bulky image data, for status output.
+pub fn OledMode.summary(m: OledMode) -> std.json.Value {
+    match m {
+        .Image { name, frames } => tagged("image", [("name", jstr(name)), ("frame_count", jint(frames.len()))]),
+        _ => m.to_json(),
+    }
+}
+
+pub fn align_or_center(v: std.json.Value) -> Align fails { BadJson } {
+    if v.get_view("align") is .None { return .Center }
+    let name: str = text_in(v, "align")?
+    let .Some(got) = Align.parse(name) else { fail in_field("align", unknown_variant(name, "`left`, `center`, `right`")) }
+    got
+}
+
+pub fn OledMode.from_json(v: std.json.Value) -> OledMode fails { BadJson } {
+    match tag_of(v, "OledMode")? {
+        "release" => .Release,
+        "blank" => .Blank,
+        "sysinfo" => .Sysinfo,
+        "text" => .Text { text: text_in(v, "text")?, align: align_or_center(v)? },
+        "clock" => .Clock { format: text_or(v, "format", DEFAULT_CLOCK)? },
+        "image" => {
+            let list = need(v, "frames")?
+            let .List { items } = list else { fail in_field("frames", wrong_type(list, "a sequence")) }
+            let frames: Vec<AnimFrame> = []
+            for i in 0..items.len() {
+                let item = items.get(i)
+                need_object(item, "struct AnimFrame")?
+                let .Some(frame) = Frame.from_base64(text_in(item, "frame")?) else {
+                    fail BadJson { why: "frame must be ${FRAME_BYTES} bytes" }
+                }
+                frames.push(AnimFrame { frame, delay_ms: u32_in(item, "delay_ms")? })
+            }
+            .Image { name: text_in(v, "name")?, frames: move frames }
+        }
+        got => fail in_field("type", unknown_variant(got, "`release`, `blank`, `text`, `image`, `clock`, `sysinfo`")),
+    }
+}
+
+/// Whether the frame changes on its own, so every tick needs rendering.
+/// Clock and sysinfo change at most once a second, which the regular OLED
+/// rewrite already covers.
+pub fn OledMode.is_animated(m: OledMode) -> bool { if m is .Image { frames, .. } { frames.len() > 1 } else { false } }
+
+/// Everything that is saved to disk and in profiles.
+pub struct Settings { lighting: Lighting, oled: OledMode }
+
+pub fn Settings.new() -> Settings { Settings { lighting: Lighting.new(), oled: .Sysinfo } }
+
+pub fn Settings.to_json(s: Settings) -> std.json.Value { jobj([("lighting", s.lighting.to_json()), ("oled", s.oled.to_json())]) }
+
+pub fn Settings.from_json(v: std.json.Value) -> Settings fails { BadJson } {
+    need_object(v, "struct Settings")?
+    let s = Settings.new()
+    if v.get_view("lighting") is .Some(l) { s.lighting = Lighting.from_json(l)? }
+    if v.get_view("oled") is .Some(o) { s.oled = OledMode.from_json(o)? }
+    s
+}
+
+/// Most flashes active at once. Adding one beyond this drops the oldest.
+pub const MAX_FLASHES: u64 = 64
+
+/// A temporary highlight that expires on its own. Times here and below are
+/// monotonic nanoseconds.
+pub struct Flash {
+    keys: Vec<u8>,
+    color: Rgb,
+    started: u64,
+    until: u64,
+    /// Toggle on/off at this interval instead of holding steady.
+    blink_ms: Option<u32>,
+}
+
+/// Most key presses remembered at once. A new one beyond this drops the
+/// oldest.
+pub const MAX_PRESSES: u64 = 128
+
+/// A key press that the reactive layer is still drawing. Kept in memory
+/// only, and only while it still lights something.
+@derive(Copy)
+pub struct Press {
+    key: u8,
+    at: u64,
+    /// `.None` while the key is held.
+    released: Option<u64>,
+}
+
+pub struct Notification { text: str, until: u64 }
+
+/// Shared between the API and the render and input threads.
+pub struct State {
+    settings: Settings,
+    flashes: Vec<Flash>,
+    /// Recent key presses, oldest first, for the reactive layer. Never
+    /// logged, saved or served by the API.
+    presses: Vec<Press>,
+    notification: Option<Notification>,
+    /// Set by the render thread.
+    device: Option<DeviceInfo>,
+    last_error: Option<str>,
+    /// Last lighting and OLED frame computed by the render thread. The
+    /// lighting leaves out the reactive layer.
+    frame_lighting: LightingFrame,
+    frame_oled: Option<Frame>,
+    /// When the OLED mode last changed; animations play from here.
+    oled_since: Option<u64>,
+    /// Counts the changes to `settings`.
+    turn: u64,
+    /// The daemon is shutting down.
+    stopping: bool,
+}
+
+pub fn State.new(move settings: Settings) -> State {
+    State {
+        settings: move settings, flashes: [], presses: [], notification: .None, device: .None, last_error: .None,
+        frame_lighting: LightingFrame.onboard(), frame_oled: .None, oled_since: .None, turn: 0, stopping: false,
+    }
+}
+
+/// The number of the settings change being made.
+pub fn State.next_turn(mut s: State) -> u64 {
+    s.turn += 1
+    s.turn
+}
+
+pub fn State.form(s: State) -> FormFactor { if s.device is .Some(d) { d.model.form } else { .Tkl } }
+
+/// Whether the output changes from tick to tick without any API call.
+pub fn State.animated(s: State) -> bool {
+    for f in s.flashes { if f.blink_ms is .Some(_) { return true } }
+    s.settings.lighting.effect.is_animated() || s.presses.len() > 0 || (s.notification is .None && s.settings.oled.is_animated())
+}
+
+/// Drop what has run out by `now`.
+pub fn State.expire(mut s: State, now: u64) {
+    s.flashes.retain({ f => f.until > now })
+    let reactive = s.settings.lighting.reactive
+    s.presses.retain({ p => reactive.lights(p, now) })
+    let over: bool = if s.notification is .Some(n) { n.until <= now } else { false }
+    if over { s.notification = .None }
+}
+
+pub fn State.add_flash(mut s: State, move flash: Flash) {
+    while s.flashes.len() >= MAX_FLASHES { let _ = try s.flashes.remove(0) }
+    s.flashes.push(move flash)
+}
+
+/// Record a key press for the reactive layer.
+pub fn State.press(mut s: State, key: u8, at: u64) {
+    while s.presses.len() >= MAX_PRESSES { let _ = try s.presses.remove(0) }
+    s.presses.push(Press { key, at, released: .None })
+}
+
+/// Record a key release, which starts the fade of its latest press.
+pub fn State.release(mut s: State, key: u8, at: u64) {
+    let i: u64 = s.presses.len()
+    while i > 0 {
+        i -= 1
+        if s.presses[i].key == key && s.presses[i].released is .None {
+            s.presses[i].released = .Some(at)
+            return
+        }
+    }
+}
+
+/// Treat every held key as released, for when input stops being read and no
+/// release would arrive.
+pub fn State.release_all(mut s: State, at: u64) {
+    for i in 0..s.presses.len() { if s.presses[i].released is .None { s.presses[i].released = .Some(at) } }
+}
+
+/// When the next flash or notification runs out.
+pub fn State.next_expiry(s: State) -> Option<u64> {
+    let next: Option<u64> = if s.notification is .Some(n) { .Some(n.until) } else { .None }
+    for f in s.flashes { next = .Some(if next is .Some(t) { std.num.min(t, f.until) } else { f.until }) }
+    next
+}
+
+test "settings survive json" {
+    let text: str = "{\"lighting\":{\"effect\":{\"type\":\"wave\",\"period_ms\":3000,\"wavelength\":18.0,\"direction\":\"up\"},\"keys\":{\"a\":\"#010203\",\"esc\":\"#ff0000\"},\"reactive\":{\"type\":\"ripple\",\"color\":\"#ffffff\",\"fade_ms\":1000,\"speed\":20.0,\"width\":1.5},\"brightness\":40},\"oled\":{\"type\":\"clock\",\"format\":\"%H\"}}"
+    assert Settings.from_json(std.json.Value.parse(text)?)?.to_json().encode() == text
+}
+
+test "missing settings take their defaults" {
+    let s = Settings.from_json(std.json.Value.parse("{\"lighting\":{\"effect\":{\"type\":\"breathe\",\"color\":\"red\"}}}")?)?
+    assert s.lighting.to_json().encode() == "{\"effect\":{\"type\":\"breathe\",\"color\":\"#ff0000\",\"period_ms\":3000},\"keys\":{},\"reactive\":{\"type\":\"off\"},\"brightness\":100}"
+    assert s.oled is .Sysinfo
+}
+
+test "presses are capped and released newest first" {
+    let s = State.new(Settings.new())
+    for i in 0..MAX_PRESSES + 5 { s.press(4, i) }
+    assert s.presses.len() == MAX_PRESSES
+    assert s.presses[0].at == 5
+    s.release(4, 1000)
+    assert s.presses[MAX_PRESSES - 1].released is .Some(_)
+    assert s.presses[MAX_PRESSES - 2].released is .None
+    s.release_all(2000)
+    assert s.presses[MAX_PRESSES - 1].released == .Some(1000)
+    assert s.presses[0].released == .Some(2000)
+}

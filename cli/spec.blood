@@ -1,0 +1,510 @@
+namespace apexkb_blood
+
+// Every command, option and help text. The parser and the help pages both
+// read this table.
+
+/// What an option or argument accepts.
+pub enum ValueKind {
+    /// No value: the option is on or absent.
+    Flag,
+    Text,
+    /// Text that may not be empty.
+    Path,
+    /// A whole number up to `max`.
+    Int { max: u64 },
+    Float,
+    /// An IP address and port.
+    Address,
+    /// One of the names in this comma-separated list.
+    OneOf { names: str },
+}
+
+/// An option, or a positional argument if `positional` is set.
+pub struct Arg {
+    /// The long option without its dashes, or the argument's name.
+    name: str,
+    kind: ValueKind = .Text,
+    help: str = "",
+    /// One letter, or empty.
+    short: str = "",
+    /// What help calls the value; the upper-case name if empty.
+    value: str = "",
+    /// The value used when it is not given, shown in help.
+    default: str = "",
+    positional: bool = false,
+    optional: bool = false,
+    /// Takes every remaining argument.
+    many: bool = false,
+    /// Fewest values a `many` argument takes.
+    least: u64 = 1,
+    /// An option this one cannot be used with.
+    conflicts: str = "",
+}
+
+/// A command. Line breaks in `about` and `long` only mark paragraphs and
+/// lines that start with a space, as in Rust doc comments.
+pub struct Command {
+    name: str,
+    about: str,
+    /// What `--help` shows after `about`.
+    long: str = "",
+    /// Ends `--help`.
+    examples: str = "",
+    /// Ends `-h`.
+    after: str = "",
+    alias: str = "",
+    args: Vec<Arg> = [],
+    subs: Vec<Command> = [],
+    /// Runs without a subcommand too.
+    runs_alone: bool = false,
+    /// No arguments at all shows the help.
+    help_if_empty: bool = false,
+}
+
+priv const U8: ValueKind = .Int { max: 0xFF }
+priv const U32: ValueKind = .Int { max: 0xFFFF_FFFF }
+priv const U64: ValueKind = .Int { max: 0xFFFF_FFFF_FFFF_FFFF }
+
+priv const FORMS: str = "tkl, full"
+priv const EFFECTS: str = "off, static, breathe, spectrum, wave, gradient, twinkle, onboard"
+priv const REACTIVE_MODES: str = "off, keys, ripple"
+priv const DIRECTIONS: str = "right, left, up, down"
+priv const ALIGNS: str = "left, center, right"
+priv const FITS: str = "contain, cover, stretch"
+
+/// The options every command takes.
+pub fn global_args() -> Vec<Arg> {
+    [
+        Arg { name: "socket", kind: .Path, value: "PATH", help: "Daemon socket [env: APEXKB_SOCKET] [default: $$XDG_RUNTIME_DIR/apexkb.sock]" },
+        Arg { name: "json", kind: .Flag, help: "Print the raw JSON response (or {\"error\": ...}) instead of text" },
+    ]
+}
+
+priv fn text_arg(name: str) -> Arg { Arg { name: name.clone(), positional: true } }
+priv fn slot_arg() -> Arg { Arg { name: "slot", kind: U8, positional: true } }
+priv fn write_flag(help: str) -> Arg { Arg { name: "write", kind: .Flag, help: help.clone() } }
+priv fn duration(default: str, help: str) -> Arg {
+    Arg { name: "duration-ms", short: "d", kind: U64, value: "MS", default: default.clone(), help: help.clone() }
+}
+priv fn words_arg() -> Arg { Arg { name: "text", positional: true, many: true, help: "Words are joined with spaces" } }
+
+/// How an image is converted, for `oled image` and `onboard oled`.
+priv fn image_args() -> Vec<Arg> {
+    [
+        Arg { name: "path", kind: .Path, positional: true },
+        Arg { name: "fit", kind: .OneOf { names: FITS }, default: "contain", help: "contain: fit inside, keep aspect; cover: fill and crop; stretch: exact 128x40" },
+        Arg { name: "no-dither", kind: .Flag, help: "Use a plain threshold instead of Floyd-Steinberg dithering" },
+        Arg { name: "threshold", kind: U8, default: "128", help: "Brightness cutoff 0-255 used with --no-dither" },
+        Arg { name: "invert", kind: .Flag, help: "Swap black and white" },
+    ]
+}
+
+/// The whole command line.
+pub fn cli() -> Command {
+    Command {
+        name: "apexkb",
+        about: "Control SteelSeries Apex keyboards: per-key RGB, effects, OLED and profiles.",
+        long: r"apexkb is a Linux replacement for SteelSeries GG. A small daemon drives
+the keyboard, and this CLI exposes everything it can do, both for people
+and for scripts and agents (add --json).",
+        after: "Run `apexkb --help` for concepts, color and key syntax, and exit codes,\nor `apexkb reference` for the full help of every command.",
+        examples: OVERVIEW,
+        help_if_empty: true,
+        subs: [
+            daemon_command(),
+            Command { name: "status", about: "Show the connected keyboard and current lighting, OLED and profiles." },
+            Command {
+                name: "keys",
+                about: "List key names, aliases and groups usable in key selectors.",
+                long: r"With --json, each key also has its LED code and physical position
+(x, y, w in key units), which is enough to draw the keyboard.",
+                args: [Arg { name: "form", kind: .OneOf { names: FORMS }, help: "Layout to list [default: the connected keyboard's, else tkl]" }],
+            },
+            Command { name: "schema", about: "Print the HTTP API description as JSON (works without the daemon)." },
+            Command { name: "reference", about: "Print the full help of every command (alias: --help-verbose)." },
+            update_command(),
+            Command {
+                name: "fill",
+                about: "Paint every key one color and remove all per-key overrides.",
+                long: "Same as `effect static --color COLOR` followed by `clear`.",
+                examples: "EXAMPLES\n  apexkb fill '#002244'\n  apexkb fill warm",
+                args: [text_arg("color")],
+            },
+            set_command(),
+            Command {
+                name: "clear",
+                about: "Remove per-key overrides: all of them, or those matching SELECTOR.",
+                args: [Arg { name: "selector", positional: true, optional: true }],
+            },
+            effect_command(),
+            reactive_command(),
+            Command {
+                name: "brightness",
+                about: "Set global lighting brightness, 0-100.",
+                long: r"Applied by the daemon to everything it draws. Onboard lighting itself
+follows the keyboard's own brightness keys instead.",
+                args: [Arg { name: "percent", kind: U8, positional: true }],
+            },
+            flash_command(),
+            onboard_command(),
+            Command { name: "frame", about: "Print the color each key is being sent right now." },
+            oled_command(),
+            profile_command(),
+            raw_command(),
+        ],
+    }
+}
+
+priv fn daemon_command() -> Command {
+    Command {
+        name: "daemon",
+        about: "Run the daemon that owns the keyboard (foreground).",
+        long: r"Only one daemon can run at a time. It reconnects when the keyboard is
+replugged, and on SIGINT/SIGTERM it hands lighting back to the keyboard
+and clears the OLED. Set RUST_LOG=debug for verbose logs.",
+        examples: "EXAMPLES\n  apexkb daemon\n  apexkb daemon --tcp 127.0.0.1:7171\n  systemctl --user enable --now apexkb   # see packaging/apexkb.service",
+        args: [
+            Arg { name: "tcp", kind: .Address, value: "ADDR", help: "Also serve the HTTP API over TCP. Keep it on localhost; there is no auth" },
+            Arg { name: "config-dir", kind: .Path, value: "DIR", help: "Where state and profiles are stored [default: $$XDG_CONFIG_HOME/apexkb]" },
+        ],
+    }
+}
+
+priv fn update_command() -> Command {
+    Command {
+        name: "update",
+        about: "Update apexkb to the latest GitHub release (works without the daemon).",
+        long: r"Downloads the release binary, checks its SHA-256 and replaces the
+running binary in place, so install apexkb somewhere you can write
+(the README uses ~/.local/bin). If the apexkb.service user unit is
+active it is restarted; a daemon started by hand keeps running the old
+version until you restart it. Builds from source (version ending in
+-dev) count as older than the release of the same version.
+
+With --json: {current, latest, update_available, release_url, updated,
+and after an update path and service_restarted}.",
+        examples: "EXAMPLES\n  apexkb update --check\n  apexkb update\n  apexkb --version",
+        args: [
+            Arg { name: "check", kind: .Flag, help: "Only report whether a newer release exists" },
+            Arg { name: "force", kind: .Flag, conflicts: "check", help: "Reinstall the latest release even if it is not newer" },
+        ],
+    }
+}
+
+priv fn set_command() -> Command {
+    Command {
+        name: "set",
+        about: "Give keys fixed colors on top of the current effect.",
+        long: r"Takes alternating SELECTOR COLOR pairs. Overrides stay until cleared
+with `clear`, `fill`, or by applying a profile.",
+        examples: "EXAMPLES\n  apexkb set wasd red\n  apexkb set wasd red esc white 'f1 f2 f3' '#00ff88'\n  apexkb set 0x87 blue",
+        help_if_empty: true,
+        args: [Arg { name: "pairs", value: "SELECTOR] [COLOR", positional: true, optional: true, many: true, least: 2 }],
+    }
+}
+
+priv fn effect_command() -> Command {
+    Command {
+        name: "effect",
+        about: "Set the whole-board lighting effect.",
+        long: r"Options that do not apply to the chosen effect are ignored.
+  off        all LEDs off
+  static     --color (required)
+  breathe    --color (required), --period-ms [3000]
+  spectrum   whole board cycles hues; --period-ms [10000]
+  wave       rainbow sweep; --period-ms [3000], --wavelength [18],
+             --direction [right]
+  gradient   --from, --to (required), --direction [right]
+  twinkle    --color (required), --background [#000000], --period-ms [3000]
+  onboard    the keyboard's own lighting; overrides and flashes still
+             show on their keys
+
+Animated effects are rendered by the daemon at about 30 fps.",
+        examples: "EXAMPLES\n  apexkb effect wave --period-ms 2500 --direction left\n  apexkb effect breathe -c cyan -p 4000\n  apexkb effect gradient --from purple --to orange -d down\n  apexkb effect twinkle -c white --background '#000022'\n  apexkb effect onboard",
+        args: [
+            Arg { name: "name", kind: .OneOf { names: EFFECTS }, positional: true },
+            Arg { name: "color", short: "c", help: "Main color (static, breathe, twinkle)" },
+            Arg { name: "from", help: "Gradient start color" },
+            Arg { name: "to", help: "Gradient end color" },
+            Arg { name: "background", help: "Twinkle background color" },
+            Arg { name: "period-ms", short: "p", kind: U32, value: "MS", help: "Length of one effect cycle in milliseconds" },
+            Arg { name: "wavelength", kind: .Float, value: "KEYS", help: "Width of one full rainbow in key units (wave)" },
+            Arg { name: "direction", short: "d", kind: .OneOf { names: DIRECTIONS }, help: "Direction of travel (wave, gradient)" },
+        ],
+    }
+}
+
+priv fn reactive_command() -> Command {
+    Command {
+        name: "reactive",
+        about: "Light keys up when they are pressed.",
+        long: r"A layer above the effect and the overrides, so it combines with any
+effect. Options that do not apply to the chosen mode are ignored.
+  off      stop reading key presses (default)
+  keys     a pressed key shows --color while held, then fades out
+           over --fade-ms [500]
+  ripple   a ring of --color spreads from each pressed key at --speed
+           [20] key units per second, --width [1.5] keys thick, and
+           fades out over --fade-ms [1000]
+--color defaults to white.
+
+The daemon reads presses from the keyboard's own HID interfaces, only
+while a mode other than off is set. Typing works as usual. Presses are
+kept in memory only until their highlight fades, are never logged or
+saved, and `frame` leaves the reactive layer out.",
+        examples: "EXAMPLES\n  apexkb reactive keys\n  apexkb reactive keys -c cyan --fade-ms 1000\n  apexkb reactive ripple -c orange --speed 30\n  apexkb effect off && apexkb reactive ripple   # ripples on a dark board\n  apexkb reactive off",
+        args: [
+            Arg { name: "mode", kind: .OneOf { names: REACTIVE_MODES }, positional: true },
+            Arg { name: "color", short: "c", help: "Highlight color" },
+            Arg { name: "fade-ms", short: "f", kind: U32, value: "MS", help: "How long a highlight takes to fade out" },
+            Arg { name: "speed", kind: .Float, value: "KEYS", help: "How fast a ripple spreads, in key units per second" },
+            Arg { name: "width", kind: .Float, value: "KEYS", help: "Thickness of a ripple ring, in key units" },
+        ],
+    }
+}
+
+priv fn flash_command() -> Command {
+    Command {
+        name: "flash",
+        about: "Highlight keys temporarily, steady or blinking.",
+        long: r"Flashes sit above overrides and expire on their own. Up to 64 can be
+active at once, and the newest wins where they overlap. Adding one
+beyond that ends the oldest early.",
+        examples: "EXAMPLES\n  apexkb flash esc red\n  apexkb flash fkeys orange -d 5000 -b 250",
+        args: [
+            text_arg("selector"),
+            text_arg("color"),
+            duration("1000", "How long the flash lasts (max 600000)"),
+            Arg { name: "blink-ms", short: "b", kind: U32, value: "MS", help: "Toggle on and off at this interval instead of holding steady" },
+        ],
+    }
+}
+
+priv fn onboard_command() -> Command {
+    let oled_args = image_args()
+    oled_args.push(write_flag("Store the image in the keyboard"))
+    let picture: Vec<Arg> = [slot_arg()]
+    for a in oled_args { picture.push(a.clone()) }
+    Command {
+        name: "onboard",
+        about: r"Hand lighting back to the keyboard, or read and edit the profiles
+stored in it.",
+        long: r"Without a subcommand: same as `effect onboard`. Any overrides stay on
+their keys; run `clear` first to hand back the whole board.
+
+The keyboard stores five profiles (slots 1-5, GG's Config 1-5) that
+work with no software running: key remaps, a second layer of remaps
+used while the META key is held, macros and an OLED image. Per-key
+lighting is not part of them yet.
+
+Edits (remap, rename, oled, restore) read the slot, change only what
+they are about, and show the change without writing it. Add --write
+to store it: the slot's old bytes are saved under
+~/.config/apexkb/onboard/, the slot is written, read back and
+compared, and the keyboard switches to it. `onboard restore` puts a
+saved slot back; `onboard read SLOT --bin FILE` saves one by hand.",
+        examples: "EXAMPLES\n  apexkb onboard\n  apexkb onboard list\n  apexkb onboard read 1 --bin slot1.bin\n  apexkb onboard remap 1 capslock esc            # dry run\n  apexkb onboard remap 1 capslock esc --write\n  apexkb onboard remap 1 capslock default --write\n  apexkb onboard oled 2 cat.png --write\n  apexkb onboard select 2\n  apexkb onboard restore 1 slot1.bin --write",
+        runs_alone: true,
+        subs: [
+            Command { name: "list", about: "List the five slots by name." },
+            Command {
+                name: "read",
+                about: "Decode a slot: name, key mappings, lighting options, macros, OLED.",
+                long: r"Changes nothing on the keyboard. Mappings lists every key that does
+something other than type itself; stock profiles already bind the
+media controls (0xf1-0xf8) and some META functions.",
+                args: [
+                    slot_arg(),
+                    Arg { name: "bin", kind: .Path, value: "FILE", help: "Also save the slot's raw bytes to FILE (a backup for `restore`)" },
+                    Arg { name: "oled", kind: .Flag, help: "Print the stored OLED image as ASCII art" },
+                ],
+            },
+            Command { name: "select", alias: "slot", about: "Switch the keyboard to a slot. Stored data is not touched.", args: [slot_arg()] },
+            Command {
+                name: "remap",
+                about: "Make KEY send TARGET, or `default` to make it type itself again.",
+                long: "TARGET is any key name, modifiers included. A dry run unless --write.",
+                args: [
+                    slot_arg(),
+                    text_arg("key"),
+                    text_arg("target"),
+                    Arg { name: "meta", kind: .Flag, help: "Edit the layer used while the META key is held" },
+                    write_flag("Store the change in the keyboard"),
+                ],
+            },
+            Command {
+                name: "rename",
+                about: "Rename a slot (up to 23 ASCII characters). A dry run unless --write.",
+                args: [slot_arg(), text_arg("name"), write_flag("Store the name in the keyboard")],
+            },
+            Command {
+                name: "oled",
+                about: r"Store an image as the slot's OLED picture, shown while apexkb is not
+drawing on the screen. A dry run unless --write.",
+                long: r"Takes the same images and options as `oled image`; an animated GIF
+keeps its first frame.",
+                args: picture,
+            },
+            Command {
+                name: "restore",
+                about: "Put back a slot saved with `read --bin`. A dry run unless --write.",
+                args: [slot_arg(), Arg { name: "file", kind: .Path, positional: true }, write_flag("Store the saved slot in the keyboard")],
+            },
+            Command {
+                name: "dump",
+                about: r"Read the raw bytes of an onboard file: profiles 0x0201-0x0205, or the
+undecoded lighting files 0x0301-0x0305.",
+                args: [
+                    text_arg("file"),
+                    Arg { name: "len", kind: U64, help: "Bytes to read [default: 12288]" },
+                    Arg { name: "out", kind: .Path, value: "FILE", help: "Save to FILE instead of printing a hex dump" },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn oled_command() -> Command {
+    Command {
+        name: "oled",
+        about: "Control the 128x40 OLED screen.",
+        help_if_empty: true,
+        subs: [
+            Command {
+                name: "text",
+                about: "Show text, sized automatically and word-wrapped.",
+                long: r"The largest font that fits is used: about 12 characters x 2 lines at
+the biggest, down to 32 x 6 at the smallest. Newlines in the text
+start a new line.",
+                examples: "EXAMPLES\n  apexkb oled text hello world\n  apexkb oled text --align left \"$$(printf 'line one\\nline two')\"",
+                args: [words_arg(), Arg { name: "align", short: "a", kind: .OneOf { names: ALIGNS }, default: "center" }],
+            },
+            Command {
+                name: "image",
+                about: "Show a PNG, JPEG, BMP or animated GIF, converted to 1-bit.",
+                long: r"GIFs loop with their own frame timing. Photos look best dithered (the
+default); logos and line art look best with --no-dither.",
+                examples: "EXAMPLES\n  apexkb oled image cat.gif\n  apexkb oled image logo.png --fit stretch --no-dither --threshold 100",
+                args: image_args(),
+            },
+            Command {
+                name: "clock",
+                about: "Show a clock.",
+                examples: "EXAMPLES\n  apexkb oled clock\n  apexkb oled clock -f '%H:%M:%S'\n  apexkb oled clock -f '%a %d %b'",
+                args: [Arg { name: "format", short: "f", default: DEFAULT_CLOCK, help: "strftime format" }],
+            },
+            Command { name: "sysinfo", about: "Show live CPU and RAM usage bars (the default mode)." },
+            Command { name: "blank", about: "Turn the screen off (stays off)." },
+            Command { name: "release", about: "Clear the screen and stop drawing on it." },
+            Command {
+                name: "notify",
+                about: "Show a message over the current mode for a while.",
+                examples: "EXAMPLES\n  apexkb oled notify \"Build passed\"\n  apexkb oled notify -d 10000 \"Meeting in 5 min\"",
+                args: [words_arg(), duration("5000", "")],
+            },
+            Command { name: "preview", about: "Print what the screen shows right now as ASCII art (# = lit)." },
+            Command { name: "status", about: "Show the current OLED mode." },
+        ],
+    }
+}
+
+priv fn profile_command() -> Command {
+    Command {
+        name: "profile",
+        about: "Save, apply and manage named setups (lighting and OLED together).",
+        help_if_empty: true,
+        subs: [
+            Command { name: "list", about: "List saved profiles." },
+            Command {
+                name: "save",
+                about: "Save the current lighting and OLED setup under NAME.",
+                long: r"Names may contain letters, digits, '-' and '_'. An existing profile
+with the same name is overwritten.",
+                args: [text_arg("name")],
+            },
+            Command { name: "apply", about: "Replace the current setup with a saved profile.", args: [text_arg("name")] },
+            Command { name: "show", about: "Print a profile's contents.", args: [text_arg("name")] },
+            Command { name: "delete", about: "Delete a saved profile.", args: [text_arg("name")] },
+        ],
+    }
+}
+
+priv fn raw_command() -> Command {
+    Command {
+        name: "raw",
+        about: "Send a request straight to the HTTP API (see `apexkb schema`).",
+        long: r"BODY is JSON, or @FILE to send a file's raw bytes (images).
+The response is always printed as JSON.",
+        examples: "EXAMPLES\n  apexkb raw GET /v1/lighting\n  apexkb raw PUT /v1/lighting '{\"effect\":{\"type\":\"off\"},\"keys\":{\"esc\":\"red\"},\"brightness\":80}'\n  apexkb raw POST '/v1/oled/image?fit=cover' @photo.png",
+        args: [
+            Arg { name: "method", positional: true, help: "GET, POST, PUT or DELETE" },
+            Arg { name: "path", positional: true, help: "Path including any query string, e.g. /v1/status" },
+            Arg { name: "body", positional: true, optional: true },
+        ],
+    }
+}
+
+/// Ends `apexkb --help`.
+priv const OVERVIEW: str = r##"CONCEPTS
+  The daemon (`apexkb daemon`) owns the keyboard. Every other command is a
+  client that talks to it over $XDG_RUNTIME_DIR/apexkb.sock. Settings are
+  saved on every change (~/.config/apexkb/) and restored when it restarts.
+
+  Lighting is layered, bottom to top:
+    1. effect      whole-board animation (`effect`), or `onboard` to let the
+                   keyboard's own profile drive the LEDs
+    2. overrides   fixed per-key colors (`set`, `clear`)
+    3. reactive    keys that light up when pressed, or ripples (`reactive`)
+    4. flashes     temporary highlights that expire on their own (`flash`)
+    5. brightness  global 0-100 scale (`brightness`)
+  On top of the onboard effect, overrides, reactive highlights and flashes
+  light only their own keys and the rest of the board keeps its onboard
+  lighting.
+
+  The OLED (128x40, monochrome) shows one mode at a time: text, image, clock,
+  sysinfo (default), blank or release. `oled notify` shows a message over it for a while.
+  `profile save` stores lighting and OLED together under a name.
+
+  The keyboard also stores five profiles of its own (`onboard`): key remaps,
+  a META layer, macros and an OLED image that work with no software running.
+
+COLORS
+  #rrggbb, #rgb, or a name: off black white red green blue yellow orange cyan
+  teal magenta purple pink warm
+
+KEY SELECTORS
+  A comma- or space-separated list of any of:
+    key names      esc f1..f12 prtsc scrlk pause grave 1..0 minus equal
+                   backspace insert home pgup tab q..p lbracket rbracket
+                   backslash delete end pgdn capslock a..l semicolon quote
+                   enter lshift z..m comma period slash rshift up lctrl lwin
+                   lalt space ralt fn menu rctrl left down right, numpad keys
+                   kp0..kp9 etc. Common aliases work (escape, ctrl, win, del).
+                   `apexkb keys` lists them all.
+    raw LED codes  0x87
+    groups         all letters numbers fkeys wasd arrows nav modifiers numpad
+  Quote a selector that contains spaces: apexkb set 'q w e' red
+
+OUTPUT AND EXIT CODES
+  Output is human-readable text by default. With --json the daemon's JSON
+  response is printed unchanged, and errors print {"error": "..."} to stdout.
+    0  success
+    1  request rejected or failed (bad color, unknown key, ...)
+    2  invalid command line
+    3  daemon not reachable (start it with `apexkb daemon`)
+
+UPDATES
+  `apexkb update` installs the latest GitHub release (`--check` only looks).
+  `apexkb --version` prints this binary's version, `apexkb status` warns
+  when the running daemon is a different version.
+
+EXAMPLES
+  apexkb effect wave --period-ms 2500
+  apexkb set wasd red esc white
+  apexkb reactive ripple -c cyan
+  apexkb flash fkeys red -d 2000 -b 150
+  apexkb oled text "build passed"
+  apexkb profile save gaming
+
+Run `apexkb <command> --help` for one command, or `apexkb reference`
+(alias: --help-verbose) for every command's full help at once."##

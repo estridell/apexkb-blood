@@ -1,0 +1,125 @@
+namespace apexkb_blood
+
+// Packet encoders for the gen 1 Apex protocol (Apex 7, Apex 7 TKL, Apex Pro, Apex 5).
+// Everything here is pure so it can be tested without hardware.
+//
+// The control interface (USB interface 1) has no numbered reports and exposes a 64-byte output
+// report and a 642-byte feature report. Buffers returned here are ready for hidraw: they start
+// with the report number byte (0) where the kernel expects one.
+//
+// Sources: OpenRGB's `SteelSeriesApexController` and apex-tux, confirmed against an Apex 7 TKL
+// running firmware 4.1.0.
+
+/// USB interface that accepts lighting, OLED and query commands.
+pub const CONTROL_INTERFACE: u8 = 1
+
+/// Output report payload length (without the report number byte).
+pub const OUTPUT_LEN: u64 = 64
+/// Feature report payload length (without the report number byte).
+pub const FEATURE_LEN: u64 = 642
+
+/// Set per-key colors directly, bypassing the onboard lighting.
+pub const CMD_DIRECT: u8 = 0x3A
+/// Hand lighting back to the keyboard's onboard profile.
+pub const CMD_ONBOARD: u8 = 0x3B
+/// Draw a 128x40 bitmap on the OLED.
+pub const CMD_OLED: u8 = 0x61
+/// Query firmware version (reply: ASCII, NUL padded).
+pub const CMD_FIRMWARE: u8 = 0x90
+/// Query serial number (reply: 19 ASCII bytes).
+pub const CMD_SERIAL: u8 = 0xFF
+
+/// Maximum key entries per direct lighting packet.
+pub const KEYS_PER_PACKET: u64 = 160
+
+/// One key and the color it should show.
+@derive(Copy, Eq, Show)
+pub struct KeyColor { key: u8, color: Rgb }
+
+pub fn zeros(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+/// An output report carrying `bytes`, prefixed with report 0.
+pub fn output_report(bytes: [u8]) -> Vec<u8> {
+    let buf = zeros(OUTPUT_LEN + 1)
+    for i in 0..bytes.len { buf[1 + i] = bytes[i] }
+    buf
+}
+
+/// An output report carrying a bare command.
+pub fn command_report(cmd: u8) -> Vec<u8> { output_report([cmd]) }
+
+/// Direct lighting feature reports. Keys beyond one packet's capacity are
+/// split across several packets.
+pub fn direct_colors(colors: [KeyColor]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < colors.len {
+        let n: u64 = std.num.min(colors.len - at, KEYS_PER_PACKET)
+        let buf = zeros(FEATURE_LEN + 1)
+        buf[1] = CMD_DIRECT
+        buf[2] = n.to_u8()
+        for i in 0..n {
+            let k: KeyColor = colors[at + i]
+            buf[3 + i * 4] = k.key
+            buf[4 + i * 4] = k.color.r
+            buf[5 + i * 4] = k.color.g
+            buf[6 + i * 4] = k.color.b
+        }
+        out.push(move buf)
+        at += n
+    }
+    out
+}
+
+/// OLED feature report. The command byte doubles as the report number, so
+/// the buffer is sent as-is without a leading 0.
+pub fn oled_report(frame: Frame) -> Vec<u8> {
+    let buf = zeros(FEATURE_LEN)
+    buf[0] = CMD_OLED
+    for i in 0..FRAME_BYTES { buf[1 + i] = frame.bits[i] }
+    buf
+}
+
+/// Decode a NUL-padded ASCII reply.
+pub fn ascii_reply(reply: [u8]) -> str {
+    let end: u64 = 0
+    while end < reply.len && reply[end] != 0 { end += 1 }
+    let s = std.text.from_utf8_lossy(reply[0..end])
+    s.trim()
+}
+
+test "direct packet layout" {
+    let pkts = direct_colors([KeyColor { key: 0x04, color: rgb(1, 2, 3) }, KeyColor { key: 0x29, color: rgb(4, 5, 6) }])
+    assert pkts.len() == 1
+    assert pkts[0].len() == 643
+    let want: [u8; 11] = [0, 0x3A, 2, 0x04, 1, 2, 3, 0x29, 4, 5, 6]
+    for i in 0..643u64 { assert pkts[0][i] == (if i < 11 { want[i] } else { 0 }) }
+}
+
+test "direct packets split" {
+    let colors: Vec<KeyColor> = []
+    for i in 0..200u64 { colors.push(KeyColor { key: i.to_u8(), color: BLACK }) }
+    let pkts = direct_colors(colors.view_of())
+    assert pkts.len() == 2
+    assert pkts[0][2].to_u64() == KEYS_PER_PACKET
+    assert pkts[1][2].to_u64() == 200 - KEYS_PER_PACKET
+}
+
+test "oled packet layout" {
+    let f = Frame.new()
+    f.set(0, 0, true)
+    f.set(127, 39, true)
+    let p = oled_report(f)
+    assert p[0] == 0x61
+    assert p[1] == 0x80
+    assert p[640] == 0x01
+    assert p[641] == 0
+}
+
+test "ascii reply stops at NUL" {
+    assert ascii_reply("4.1.0\0\0\0") == "4.1.0"
+}
